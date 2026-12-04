@@ -7,11 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 锁定「手机扫电脑二维码」的载荷契约（阶段 83）。
- *
- * 历史教训：最初把方向做反了——让电脑用摄像头去扫手机屏幕。
- * 这里的用例把新方向钉死：二维码里装的是**手机自己的地址 + PIN**，
- * 手机扫到后直接确认配对，不再回连电脑（扩展是 MV3，无法监听端口）。
+ * 锁定「电脑显示二维码、手机扫描确认，电脑主动连接手机」的载荷契约（阶段 91）。
  */
 class PairPayloadTest {
 
@@ -21,6 +17,21 @@ class PairPayloadTest {
         assertEquals("http://192.168.1.108:8765", p?.phoneUrl)
         assertEquals("839201", p?.pin)
         assertEquals("ab12cd34", p?.token)
+    }
+
+    @Test
+    fun `电脑生成的配对码可被手机解析`() {
+        val text = PairPayload.build("http://192.168.31.8:8765", "012345")
+        val p = PairPayload.parse(text)
+        assertEquals("http://192.168.31.8:8765", p?.phoneUrl)
+        assertEquals("012345", p?.pin)
+    }
+
+    @Test
+    fun `生成连接码拒绝无效地址或不完整PIN`() {
+        assertNull(PairPayload.build("", "123456"))
+        assertNull(PairPayload.build("ftp://192.168.1.8:8765", "123456"))
+        assertNull(PairPayload.build("http://192.168.1.8:8765", "12345"))
     }
 
     @Test

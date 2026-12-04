@@ -107,6 +107,13 @@ android {
     }
 }
 
+tasks.register<Copy>("copyQrDecoder") {
+    from(rootProject.file("extension/lib/jsqr.js"))
+    into(layout.projectDirectory.dir("src/main/assets"))
+}
+
+tasks.named("preBuild") { dependsOn("copyQrDecoder") }
+
 dependencies {
     implementation(project(":parser"))
     implementation(project(":downloader"))

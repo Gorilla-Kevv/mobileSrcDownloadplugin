@@ -101,6 +101,8 @@ fun SettingsScreen() {
     val syncIp by SyncManager.localIp.collectAsStateWithLifecycle()
     val syncPort by SyncManager.port.collectAsStateWithLifecycle()
     val syncPin by SyncManager.pairingPin.collectAsStateWithLifecycle()
+    val isScanConfirmed by SyncManager.isScanConfirmed.collectAsStateWithLifecycle()
+    val pairedComputer by SyncManager.pairedComputer.collectAsStateWithLifecycle()
     var showSyncDialog by remember { mutableStateOf(false) }
     var cookieRefreshToken by remember { mutableStateOf(0) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -329,6 +331,29 @@ fun SettingsScreen() {
                 )
                 VSpace(AppTheme.spacing.sm)
 
+                Button(
+                    onClick = {
+                        if (SyncManager.startServer()) {
+                            context.startActivity(Intent(context, com.clipdown.app.sync.PairScanActivity::class.java))
+                        } else {
+                            Toast.makeText(context, "局域网服务启动失败，请检查网络后重试", Toast.LENGTH_LONG).show()
+                        }
+                    },
+                    shape = RectangleShape,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("连接电脑 · 扫描电脑二维码", style = MaterialTheme.typography.labelLarge)
+                }
+                Text(
+                    when {
+                        pairedComputer != null -> "电脑已连接：$pairedComputer"
+                        isScanConfirmed -> "扫码确认成功，等待电脑连接"
+                        else -> "电脑扩展先发现本机并显示二维码；手机扫码后，电脑主动连接本机"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
                 SettingSwitchRow(
                     title = "启用局域网同步服务",
                     desc = if (isSyncServerRunning) "地址: http://${syncIp ?: "127.0.0.1"}:$syncPort · PIN: $syncPin" else "开启后电脑端插件可直连",
@@ -368,16 +393,14 @@ fun SettingsScreen() {
                             ) {
                                 Text("重置 PIN", style = MaterialTheme.typography.labelSmall)
                             }
-                            Spacer(Modifier.width(AppTheme.spacing.xs))
-                            Button(
-                                onClick = { showSyncDialog = true },
-                                shape = RectangleShape,
-                                modifier = Modifier.height(32.dp)
-                            ) {
-                                Text("配对指引", style = MaterialTheme.typography.labelSmall)
-                            }
                         }
                     }
+                    VSpace(AppTheme.spacing.xs)
+                    OutlinedButton(
+                        onClick = { showSyncDialog = true },
+                        shape = RectangleShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("查看地址、PIN 与手动连接", style = MaterialTheme.typography.labelSmall) }
                 }
             }
         }

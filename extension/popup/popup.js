@@ -66,20 +66,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   const btnTestSaveSettings = document.getElementById("btn-test-save-settings");
   const settingsStatusBox = document.getElementById("settings-status-box");
 
-  // 快捷免输配对元素
-  const btnScanQr = document.getElementById("btn-scan-qr");
   const btnPastePairing = document.getElementById("btn-paste-pairing");
   const btnAutoDiscover = document.getElementById("btn-auto-discover");
-  const modalScanner = document.getElementById("modal-scanner");
-  const btnCloseScanner = document.getElementById("btn-close-scanner");
-  const scannerVideo = document.getElementById("scanner-video");
-  const scannerCanvas = document.getElementById("scanner-canvas");
-  const scannerCameraStatus = document.getElementById("scanner-camera-status");
-  const scannerStatusText = document.getElementById("scanner-status-text");
-  const btnUploadQrImg = document.getElementById("btn-upload-qr-img");
-  const inputQrFile = document.getElementById("input-qr-file");
-
-  // 电脑显示二维码（手机扫它）—— 阶段 83 推荐方式
   const btnShowPairQr = document.getElementById("btn-show-pair-qr");
   const modalPairQr = document.getElementById("modal-pair-qr");
   const btnClosePairQr = document.getElementById("btn-close-pair-qr");
@@ -119,7 +107,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     "promptSaveAs"
   ]);
 
-  inputPhoneUrl.value = stored.phoneUrl || "http://192.168.1.108:8765";
+  inputPhoneUrl.value = stored.phoneUrl || "";
   inputPhonePin.value = stored.phonePin || "";
   cachedTasks = stored.cached_tasks || [];
 
@@ -660,13 +648,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     const deepLink = `clipdown://cookie?platform=${platform}&data=${encodeURIComponent(info.cookie)}`;
     qrcodeContainer.innerHTML = "";
-    new QRCode(qrcodeContainer, {
-      text: deepLink,
-      width: 180,
-      height: 180,
-      colorDark: "#09060E",
-      colorLight: "#FFFFFF"
-    });
+    const qr = qrcode(0, "M");
+    qr.addData(deepLink);
+    qr.make();
+    qrcodeContainer.innerHTML = qr.createSvgTag({ cellSize: 3, margin: 8, scalable: true });
   }
 
   // 离线 DeepLink 复制
@@ -763,70 +748,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
-  // ── 局域网配对数据清洗与协议解析核心 ───────────────────────────────────────
-  function sanitizeUrl(raw) {
-    if (!raw) return "";
-    let u = String(raw).trim().replace(/：/g, ":").replace(/。/g, ".");
-    u = u.replace(/[\s\u200B-\u200D\uFEFF]+/g, "").replace(/\s*:\s*/g, ":");
-    if (u && !/^https?:\/\//i.test(u)) {
-      u = "http://" + u;
-    }
-    return u.replace(/\/+$/, "");
-  }
-
-  function parsePairPayload(text) {
-    if (!text) return null;
-    text = String(text).trim();
-
-    // 1. 标准 ClipDown 深度配对协议: clipdown://pair?url=http://...:8765&pin=...
-    if (text.startsWith("clipdown://pair")) {
-      try {
-        const qIndex = text.indexOf("?");
-        if (qIndex !== -1) {
-          const params = new URLSearchParams(text.slice(qIndex + 1));
-          const rawUrl = params.get("url");
-          const rawPin = params.get("pin");
-          if (rawUrl) {
-            return {
-              url: sanitizeUrl(rawUrl),
-              pin: (rawPin || "").trim().replace(/\D/g, "").slice(0, 6)
-            };
-          }
-        }
-      } catch (_) {}
-    }
-
-    // 2. JSON 格式配对凭据
-    if (text.startsWith("{") && text.endsWith("}")) {
-      try {
-        const obj = JSON.parse(text);
-        if (obj.url || obj.ip) {
-          const rawUrl = obj.url || `http://${obj.ip}:${obj.port || 8765}`;
-          return {
-            url: sanitizeUrl(rawUrl),
-            pin: String(obj.pin || "").trim().replace(/\D/g, "").slice(0, 6)
-          };
-        }
-      } catch (_) {}
-    }
-
-    // 3. 通用文本探测 (匹配 IP、端口与 6 位数字 PIN)
-    const ipMatch = text.match(/((?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\s*[:：]\s*\d{2,5})?)/);
-    const pinMatch = text.match(/\b(\d{6})\b/);
-
-    if (ipMatch && ipMatch[1]) {
-      let raw = ipMatch[1].replace(/[\s\u200B-\u200D\uFEFF]+/g, "").replace(/：/g, ":").replace(/\s*:\s*/g, ":");
-      if (!raw.includes(":")) raw += ":8765";
-      const cleanUrl = sanitizeUrl(raw);
-      const pin = (pinMatch && pinMatch[1]) ? pinMatch[1] : "";
-      return { url: cleanUrl, pin };
-    }
-
-    return null;
-  }
+  const { sanitizePhoneUrl: sanitizeUrl, parsePairPayload } = ClipDownPairing;
 
   async function applyAndConnectPair(pair, toastPrefix = "") {
-    if (!pair || !pair.url) return;
+    if (!pair || !pair.url || !/^\d{6}$/.test(pair.pin || "")) {
+      showStatusBox("连接码不完整，请在手机打开「设置 → 连接电脑」后重试", "error");
+      return;
+    }
     const cleanUrl = sanitizeUrl(pair.url);
     const cleanPin = (pair.pin || "").trim().replace(/\D/g, "").slice(0, 6);
 
@@ -875,219 +803,54 @@ document.addEventListener("DOMContentLoaded", async () => {
     inputPhonePin.value = inputPhonePin.value.replace(/\D/g, "").slice(0, 6);
   });
 
-  // ── 📱 电脑显示二维码（手机扫它）—— 阶段 83 推荐方向 ─────────────────────
-  //
-  // 说明：扩展是 MV3，没有监听端口的能力，手机扫完无法"回连电脑"。
-  // 因此二维码里装的是**手机自己的地址 + PIN**（由电脑通过已连接状态或自动搜寻取得），
-  // 手机扫到后即确认配对；电脑这边只要把地址/PIN 存好即可。
-  async function renderPairQr() {
-    if (!pairQrContainer) return;
-    pairQrContainer.innerHTML = "";
-    pairQrHint.textContent = "正在读取手机地址…";
-
-    const { phoneUrl, phonePin } = await getPairingConfigFromStorage();
-
-    if (!phoneUrl) {
-      pairQrHint.innerHTML = "尚未连接手机，无法生成二维码。<br><small>请先点「🔍 自动搜寻」或「⚡ 粘贴口令」建立连接。</small>";
-      return;
-    }
-    if (!phonePin || String(phonePin).length !== 6) {
-      pairQrHint.innerHTML = `已找到手机地址 <strong>${phoneUrl}</strong>，但缺少 6 位 PIN。<br><small>请先在下方填入 PIN 并保存，再刷新二维码。</small>`;
-      return;
-    }
-
-    const token = Math.random().toString(16).slice(2, 10);
-    const payload = `clipdown://pair?url=${encodeURIComponent(phoneUrl)}&pin=${phonePin}&token=${token}`;
-
-    if (typeof QRCode === "undefined") {
-      pairQrHint.textContent = "二维码库未加载，请重新加载扩展。";
-      return;
-    }
-    new QRCode(pairQrContainer, {
-      text: payload,
-      width: 200,
-      height: 200,
-      colorDark: "#09060E",
-      colorLight: "#FFFFFF"
-    });
-    pairQrHint.innerHTML = `用手机扫上方二维码即可配对<br><small>地址 ${phoneUrl} · PIN ${phonePin}</small>`;
-  }
-
-  async function getPairingConfigFromStorage() {
-    const data = await chrome.storage.local.get(["phoneUrl", "phonePin"]);
-    const url = data.phoneUrl ? String(data.phoneUrl).trim().replace(/\/+$/, "") : "";
-    const pin = String(data.phonePin || "").trim().replace(/\D/g, "").slice(0, 6);
-    return { phoneUrl: url, phonePin: pin };
-  }
-
-  if (btnShowPairQr) {
-    btnShowPairQr.addEventListener("click", async () => {
-      modalPairQr.classList.remove("hidden");
-      await renderPairQr();
-    });
-  }
-  if (btnClosePairQr) {
-    btnClosePairQr.addEventListener("click", () => modalPairQr.classList.add("hidden"));
-  }
-  if (btnRefreshPairQr) {
-    btnRefreshPairQr.addEventListener("click", () => renderPairQr());
-  }
-  if (modalPairQr) {
-    modalPairQr.addEventListener("click", e => {
-      if (e.target === modalPairQr) modalPairQr.classList.add("hidden");
-    });
-  }
-
-  // ── 扫码配对核心逻辑 (BarcodeDetector + jsQR 双轨保障) ──────────────────────
-  let cameraStream = null;
-  let scanRafId = null;
-
-  async function decodeQrFromVideoOrImage(source) {
-    // 1. 优先采用 Chromium 原生硬件加速 BarcodeDetector (Chrome 88+)
-    if (window.BarcodeDetector) {
+  async function discoverCurrentPhone() {
+    const current = sanitizeUrl(inputPhoneUrl.value);
+    const hosts = current ? [current] : [];
+    for (const url of hosts) {
       try {
-        const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
-        const results = await detector.detect(source);
-        if (results && results.length > 0 && results[0].rawValue) {
-          return results[0].rawValue;
+        const response = await fetch(`${url}/api/status`, { signal: AbortSignal.timeout(1800) });
+        if (!response.ok) continue;
+        const data = await response.json();
+        if (data.deviceName && typeof data.appVersion === "string") {
+          inputPhoneUrl.value = url;
+          await chrome.storage.local.set({ phoneUrl: url });
+          return data;
         }
       } catch (_) {}
-    }
-
-    // 2. 纯 JS 离线兜底 jsQR 引擎 (100% 稳定运行)
-    if (typeof jsQR !== "undefined" && scannerCanvas) {
-      try {
-        const w = source.videoWidth || source.naturalWidth || source.width;
-        const h = source.videoHeight || source.naturalHeight || source.height;
-        if (w && h) {
-          scannerCanvas.width = w;
-          scannerCanvas.height = h;
-          const ctx = scannerCanvas.getContext("2d", { willReadFrequently: true });
-          ctx.drawImage(source, 0, 0, w, h);
-          const imgData = ctx.getImageData(0, 0, w, h);
-          const res = jsQR(imgData.data, imgData.width, imgData.height, {
-            inversionAttempts: "dontInvert"
-          }) || jsQR(imgData.data, imgData.width, imgData.height, {
-            inversionAttempts: "onlyInvert"
-          });
-          if (res && res.data) {
-            return res.data;
-          }
-        }
-      } catch (e) {
-        console.warn("jsQR decode error:", e);
-      }
     }
     return null;
   }
 
-  async function decodeQrFromBlob(blob) {
-    const img = new Image();
-    const blobUrl = URL.createObjectURL(blob);
-    try {
-      await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-        img.src = blobUrl;
-      });
-      return await decodeQrFromVideoOrImage(img);
-    } catch (_) {
-      return null;
-    } finally {
-      URL.revokeObjectURL(blobUrl);
+  function renderPairQr() {
+    pairQrContainer.innerHTML = "";
+    const phoneUrl = sanitizeUrl(inputPhoneUrl.value);
+    const phonePin = inputPhonePin.value.trim();
+    if (!phoneUrl || !/^\d{6}$/.test(phonePin)) {
+      pairQrHint.textContent = "请先发现手机，或填写手机地址与 PIN，再生成二维码。";
+      return;
     }
+    const payload = `clipdown://pair?url=${encodeURIComponent(phoneUrl)}&pin=${phonePin}`;
+    const qr = qrcode(0, "M");
+    qr.addData(payload);
+    qr.make();
+    pairQrContainer.innerHTML = qr.createSvgTag({ cellSize: 6, margin: 8, scalable: true });
+    pairQrHint.textContent = `手机「设置 → 连接电脑 · 扫描电脑二维码」扫此码\n地址 ${phoneUrl} · PIN ${phonePin}`;
+    chrome.storage.local.set({ phoneUrl, phonePin });
   }
 
-  async function startCameraScan() {
-    scannerCameraStatus.classList.add("hidden");
-    try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error("当前环境未开放摄像头权限");
-      }
-      cameraStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment", width: { ideal: 640 }, height: { ideal: 480 } }
-      });
-      scannerVideo.srcObject = cameraStream;
-      await scannerVideo.play();
-
-      const scanLoop = async () => {
-        if (!cameraStream) return;
-        if (scannerVideo.readyState === scannerVideo.HAVE_ENOUGH_DATA) {
-          const rawText = await decodeQrFromVideoOrImage(scannerVideo);
-          if (rawText) {
-            const pair = parsePairPayload(rawText);
-            if (pair) {
-              closeScannerModal();
-              applyAndConnectPair(pair, "📷 扫码成功！");
-              return;
-            }
-          }
-        }
-        scanRafId = requestAnimationFrame(scanLoop);
-      };
-      scanRafId = requestAnimationFrame(scanLoop);
-    } catch (err) {
-      console.warn("Camera access failed:", err);
-      scannerCameraStatus.classList.remove("hidden");
-      scannerStatusText.innerHTML = `未检测到可用摄像头或未授权<br><small style="color:#94A3B8;">请直接按 <strong>Ctrl + V</strong> 粘贴手机截屏，或点击下方选择图片</small>`;
-    }
-  }
-
-  function stopCameraScan() {
-    if (scanRafId) {
-      cancelAnimationFrame(scanRafId);
-      scanRafId = null;
-    }
-    if (cameraStream) {
-      cameraStream.getTracks().forEach(t => t.stop());
-      cameraStream = null;
-    }
-    scannerVideo.srcObject = null;
-  }
-
-  function openScannerModal() {
-    modalScanner.classList.remove("hidden");
-    startCameraScan();
-  }
-
-  function closeScannerModal() {
-    stopCameraScan();
-    modalScanner.classList.add("hidden");
-    scannerCameraStatus.classList.add("hidden");
-  }
-
-  if (btnScanQr) {
-    btnScanQr.addEventListener("click", openScannerModal);
-  }
-  if (btnCloseScanner) {
-    btnCloseScanner.addEventListener("click", closeScannerModal);
-  }
-  if (modalScanner) {
-    modalScanner.addEventListener("click", e => {
-      if (e.target === modalScanner) closeScannerModal();
-    });
-  }
-  if (btnUploadQrImg) {
-    btnUploadQrImg.addEventListener("click", () => inputQrFile.click());
-  }
-  if (inputQrFile) {
-    inputQrFile.addEventListener("change", async () => {
-      const file = inputQrFile.files?.[0];
-      if (!file) return;
-      showStatusBox("正在识别图片中的二维码...", "info");
-      const text = await decodeQrFromBlob(file);
-      if (text) {
-        const pair = parsePairPayload(text);
-        if (pair) {
-          closeScannerModal();
-          applyAndConnectPair(pair, "📁 识别到图片中的配对信息！");
-          return;
-        }
-      }
-      showStatusBox("所选图片未包含有效的 ClipDown 配对二维码", "error");
-      inputQrFile.value = "";
-    });
-  }
+  btnShowPairQr.addEventListener("click", async () => {
+    modalPairQr.classList.remove("hidden");
+    pairQrHint.textContent = "正在发现手机并读取连接信息…";
+    await discoverCurrentPhone();
+    renderPairQr();
+  });
+  btnRefreshPairQr.addEventListener("click", async () => {
+    pairQrHint.textContent = "正在重新发现手机…";
+    await discoverCurrentPhone();
+    renderPairQr();
+  });
+  btnClosePairQr.addEventListener("click", () => modalPairQr.classList.add("hidden"));
+  modalPairQr.addEventListener("click", event => { if (event.target === modalPairQr) modalPairQr.classList.add("hidden"); });
 
   // ── ⚡ 一键粘贴口令 ────────────────────────────────────────────────────────
   if (btnPastePairing) {
@@ -1095,7 +858,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       try {
         const text = await navigator.clipboard.readText();
         if (!text || !text.trim()) {
-          showStatusBox("剪贴板为空，请先在手机端配对弹窗点击「复制一键配对口令」", "error");
+          showStatusBox("剪贴板为空，请在手机「查看地址、PIN 与手动连接」复制信息", "error");
           return;
         }
         const pair = parsePairPayload(text);
@@ -1129,7 +892,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         subnets.add("192.168.43"); // Android 热点
         subnets.add("172.20.10");  // iOS 热点
         subnets.add("192.168.31"); // 小米路由
-        subnets.add("10.252.146"); // 校园网/办公网用户当前网段
+        subnets.add("10.252.144");
 
         let priorityList = [];
         if (match && match[1]) {
@@ -1139,16 +902,13 @@ document.addEventListener("DOMContentLoaded", async () => {
             if (diff > 0 && lastOctet - diff >= 1) priorityList.push(`${match[1]}.${lastOctet - diff}`);
           }
         } else {
-          for (let i = 1; i <= 30; i++) {
-            priorityList.push(`192.168.1.${i}`);
-            priorityList.push(`192.168.0.${i}`);
-          }
+          for (const subnet of subnets) for (let i = 1; i <= 254; i++) priorityList.push(`${subnet}.${i}`);
         }
 
         async function probeHost(hostIp, port = 8765) {
           const testUrl = `http://${hostIp}:${port}/api/status`;
           const ctrl = new AbortController();
-          const tid = setTimeout(() => ctrl.abort(), 900);
+          const tid = setTimeout(() => ctrl.abort(), 1400);
           try {
             const resp = await fetch(testUrl, { signal: ctrl.signal });
             clearTimeout(tid);
@@ -1176,7 +936,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
 
         let found = null;
-        const batchSize = 10;
+        const batchSize = 40;
         for (let i = 0; i < priorityList.length; i += batchSize) {
           const batch = priorityList.slice(i, i + batchSize);
           const results = await Promise.all(batch.map(ip => probeHost(ip)));
@@ -1191,7 +951,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           showStatusBox(`🎉 成功发现手机: ${found.data.deviceName || found.ip}！已自动填入地址`, "success");
           inputPhonePin.focus();
         } else {
-          showStatusBox("未能在当前网段探测到手机。建议使用「📷 扫码连接」或对准手机屏幕二维码", "error");
+          showStatusBox("未能自动发现手机。请打开手机同步服务，或在下方手动填地址与 PIN；也可从系统网络设置确认当前局域网网段。", "error");
         }
       } catch (e) {
         showStatusBox(`搜寻失败: ${e.message}`, "error");
@@ -1202,30 +962,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
-  // 全局 Ctrl + V 粘贴识别 (支持直接粘贴手机截图或口令)
+  // 全局 Ctrl + V 粘贴识别（手机复制的手动连接信息）
   window.addEventListener("paste", async (e) => {
     const items = e.clipboardData?.items;
     if (!items) return;
 
     for (const item of items) {
-      if (item.type.startsWith("image/")) {
-        e.preventDefault();
-        const file = item.getAsFile();
-        if (file) {
-          showStatusBox("正在解析粘贴的图片二维码...", "info");
-          const text = await decodeQrFromBlob(file);
-          if (text) {
-            const pair = parsePairPayload(text);
-            if (pair) {
-              closeScannerModal();
-              applyAndConnectPair(pair, "📋 识别到截图二维码！");
-              return;
-            }
-          }
-          showStatusBox("粘贴的图片中未能识别到 ClipDown 配对二维码", "error");
-        }
-        return;
-      }
+      if (item.type.startsWith("image/")) break;
     }
 
     const pastedText = e.clipboardData.getData("text");

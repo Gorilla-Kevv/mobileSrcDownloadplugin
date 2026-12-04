@@ -3,6 +3,11 @@
  * 深度针对 X (Twitter)、Instagram、YouTube、小红书的媒体提取与 PC 本地直接下载
  */
 
+importScripts("../shared/pairing.js");
+importScripts("../shared/instagram.js");
+
+const { sanitizePhoneUrl, connectionErrorForStatus, requirePairedStatus } = ClipDownPairing;
+
 const PLATFORMS = {
   x: {
     name: "X (Twitter)",
@@ -38,6 +43,17 @@ const PLATFORMS = {
 
 // 缓存每个 tab 正在播放的 YouTube googlevideo 真实流
 const tabYouTubeStreams = new Map();
+const tabInstagramResponses = new Map();
+
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (message?.type !== "CLIPDOWN_INSTAGRAM_RESPONSE" || !sender.tab?.id) return;
+  const tabId = sender.tab.id;
+  const cached = tabInstagramResponses.get(tabId) || [];
+  if (!cached.some(item => item.body === message.body)) {
+    cached.push({ url: message.url, body: message.body });
+    tabInstagramResponses.set(tabId, cached.slice(-12));
+  }
+});
 
 chrome.tabs.onRemoved?.addListener((tabId) => {
   tabYouTubeStreams.delete(tabId);
@@ -45,6 +61,7 @@ chrome.tabs.onRemoved?.addListener((tabId) => {
 chrome.tabs.onUpdated?.addListener((tabId, changeInfo) => {
   if (changeInfo.url) {
     tabYouTubeStreams.delete(tabId);
+    tabInstagramResponses.delete(tabId);
   }
 });
 
@@ -158,25 +175,6 @@ async function checkAllPlatformCookies() {
   return result;
 }
 
-// 强力清洗与规范化手机局域网 URL（根除空格、全角冒号与格式错误）
-function sanitizePhoneUrl(rawUrl) {
-  if (!rawUrl) return "http://192.168.1.108:8765";
-  let url = String(rawUrl).trim();
-  // 替换全角冒号、全角句号
-  url = url.replace(/：/g, ":").replace(/。/g, ".");
-  // 移除所有内部空白字符（包括空格、制表符、零宽字符）
-  url = url.replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
-  // 修复常见的 ": 8765" 或 "198 :8765" 冒号前后残留空格
-  url = url.replace(/\s*:\s*/g, ":");
-  // 自动补全 http://
-  if (!/^https?:\/\//i.test(url)) {
-    url = "http://" + url;
-  }
-  // 移除末尾多余斜杠
-  url = url.replace(/\/+$/, "");
-  return url;
-}
-
 // 获取配对设置
 async function getPairingConfig() {
   const data = await chrome.storage.local.get(["phoneUrl", "phonePin", "autoSync"]);
@@ -192,6 +190,8 @@ async function getPairingConfig() {
 // 局域网发送 HTTP 请求到手机
 async function fetchFromPhone(endpoint, options = {}) {
   const { phoneUrl, phonePin } = await getPairingConfig();
+  if (!phoneUrl) throw new Error("尚未连接手机：请先在手机打开「设置 → 连接电脑」，再扫码或粘贴连接码");
+  if (!/^\d{6}$/.test(phonePin)) throw new Error("手机连接码不完整：请重新扫码或粘贴包含 6 位 PIN 的连接码");
   const safeEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
   const url = `${phoneUrl}${safeEndpoint}`;
 
@@ -209,7 +209,7 @@ async function fetchFromPhone(endpoint, options = {}) {
     });
 
     if (!resp.ok) {
-      let errMsg = `HTTP ${resp.status} ${resp.statusText}`;
+      let errMsg = connectionErrorForStatus(resp.status);
       try {
         const errJson = await resp.json();
         if (errJson && errJson.message) errMsg = errJson.message;
@@ -463,12 +463,18 @@ function parseInstagramFromHtml(html, shortcode) {
   };
 }
 
-async function resolveInstagramPost(shortcode, inpageItems = []) {
+async function resolveInstagramPost(shortcode, inpageItems = [], tabId = null) {
   if (!shortcode) {
     return { items: inpageItems };
   }
 
-  // 1. 请求 __a=1&__d=dis
+  // 1. 优先读取当前真实标签页已拿到的 GraphQL/REST 响应。
+  for (const response of tabInstagramResponses.get(tabId) || []) {
+    const parsed = ClipDownInstagram.parseResponse(response.body, shortcode);
+    if (parsed?.items?.length) return parsed;
+  }
+
+  // 2. 兼容旧接口；失效时继续使用页面 SSR，不再把它当唯一数据源。
   try {
     const apiUrl = `https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`;
     const resp = await fetch(apiUrl, {
@@ -492,7 +498,7 @@ async function resolveInstagramPost(shortcode, inpageItems = []) {
     console.warn("Instagram __a=1 fetch failed", e);
   }
 
-  // 2. 请求页面完整 HTML 提取
+  // 3. 请求页面完整 HTML 提取
   try {
     const pageUrl = `https://www.instagram.com/p/${shortcode}/`;
     const resp = await fetch(pageUrl, {
@@ -735,7 +741,7 @@ async function resolveMediaForPlatform(targetUrl, inpageData, senderTabId = null
     const match = targetUrl.match(/\/(p|reel|reels)\/([a-zA-Z0-9_-]+)/);
     const shortcode = match ? match[2] : (inpageData?.id || null);
     if (shortcode) {
-      const igRes = await resolveInstagramPost(shortcode, inpageData?.items || []);
+      const igRes = await resolveInstagramPost(shortcode, inpageData?.items || [], senderTabId);
       if (igRes && igRes.items && igRes.items.length > 0) {
         return {
           platform: "instagram",
@@ -834,7 +840,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         case "RESOLVE_INSTAGRAM_POST": {
           const { shortcode, inpageItems = [] } = msg;
-          const res = await resolveInstagramPost(shortcode, inpageItems);
+          const res = await resolveInstagramPost(shortcode, inpageItems, sender.tab?.id || null);
           sendResponse({ success: true, data: res });
           break;
         }
@@ -888,7 +894,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         case "TEST_CONNECTION": {
           const res = await fetchFromPhone("/api/status", { method: "GET" });
-          sendResponse({ success: true, data: res });
+          sendResponse({ success: true, data: requirePairedStatus(res) });
           break;
         }
 

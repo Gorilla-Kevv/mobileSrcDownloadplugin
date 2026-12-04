@@ -31,7 +31,7 @@
 
 0.3 **设置项必须真的接到引擎上**（阶段 84 教训）。`saveToAlbum` 在设置页存在了很久，但 `ClipDownApp` 构造 `DownloadConfig` 时压根没传这个字段，导致开关永远是默认值、用户改了没反应。**新增任何下载/存储相关设置，都要在 `ClipDownApp` 的 `combine(...)` 里接线并验证生效**。
 
-0.2 **配对方向：电脑显示二维码、手机扫（阶段 83 纠错）**。**不要做成「电脑扫手机」**——笔记本常无摄像头，且不符合使用直觉。技术上必须清楚：**扩展是 MV3，无法监听端口**，所以手机扫完不能「回连电脑」；正确做法是二维码里装**手机自己的 `http://IP:PORT` + PIN**（电脑先从「自动搜寻/已连接」取得），手机扫到即确认配对。载荷契约由 `app/sync/PairPayload` + `PairPayloadTest`（9 例）锁死，改回旧方向会被测试拦下。手机端零新增依赖（复用系统扫码器），守 2MB 红线。
+0.2 **配对方向：电脑显示二维码、手机扫（阶段 83/91）**。**不要做成「电脑扫手机」，手机也绝不能显示配对二维码**。扩展是 MV3，无法监听端口，所以手机扫完不能回连电脑；二维码装手机自己的 `http://IP:PORT` + PIN，手机用本地 WebView 摄像头 + 离线 `jsQR` 校验并确认，电脑主动访问手机。载荷由 `PairPayload` / `PairConfirmationTest` 与 `scripts/test-pairing.js` 锁定；QR 生成/解码契约由 `scripts/test-extension-qr.cjs` 验证。
 
 0.1 **查重只有一个入口：`clip/SeenLinkGuard`（阶段 82）**。别再在任何页面/服务里手写 `seenBefore || hasCompleted || dbSeen` —— 这段曾复制三份，其中一处漏接 `dedupKey` 就复现「几天前解析过却不弹提示」。同理，气泡贴边几何只走 `floatwindow/BubbleLayout`（`minX/maxX/clampX/snapX`），去重时间窗口只走 `clip/DedupeWindows`（三层串联语义见文件注释，**不要合并**）。`BubbleLayoutTest` 用纯 JVM 钉死了「贴边 = 视觉 0 间隙」这个不变量。
 
@@ -93,7 +93,7 @@
 
 ## 命令
 - 构建（Git Bash）：`export JAVA_HOME="F:\\AndroidDev\\jdk\\jdk-17.0.20.1+1" GRADLE_USER_HOME="F:\\AndroidDev\\.gradle" ANDROID_HOME="F:\\AndroidDev\\sdk" ANDROID_SDK_ROOT="F:\\AndroidDev\\sdk"` 后 `/f/AndroidDev/gradle-8.9/bin/gradle.bat -p . --no-daemon -Dorg.gradle.java.home=... :app:assembleDebug :parser:test --console=plain`
-- 测试：`:parser:test` **123 例**；`:downloader:testDebugUnitTest` **52 例**（HttpFileDownloader/M3u8Downloader/MediaRemuxer/MediaIntegrityValidator/TaskModels/DownloadController/DownloadConfigSubDir；自建 JDK `TestHttpServer`，无新增依赖）；`:app:testDebugUnitTest` **30 例**（更新清单契约 / CookieStore / Sync 协议 / QR 编码 / 书签脚本 / PairPayload / BubbleLayout）。合计 **205 例**
+- 测试：`:parser:test` **124 例**；`:downloader:testDebugUnitTest` **52 例**；`:app:testDebugUnitTest` **34 例**（更新清单契约 / CookieStore / Sync 协议 / 书签脚本 / PairPayload / PairConfirmation / BubbleLayout）。合计 **210 例**；扩展配对 6 例、标准 QR 解码、Instagram 原生响应解析另测。
 - **模拟器要访问被墙站点（X/IG）**：本机代理常只监听 `127.0.0.1:7890`，模拟器够不到 → 起一个 TCP 转发到 `0.0.0.0:<port>`（node 十几行），再 `adb shell settings put global http_proxy 10.0.2.2:<port>`；**测完删 `http_proxy` + `global_http_proxy_host` + `global_http_proxy_port` 三个键并重启模拟器**（坑 18/23），并关掉转发进程
 - **注入 JS 语法自检**：`node scripts/check-inject-js.js`（从 `WebViewHtmlFetcher` 的 Kotlin 拼串里抽出 XHR 钩子并校验括号自平衡——改过钩子必须跑，语法错在设备上只表现为"钩子静默不生效"）
 - **release**：`:app:assembleRelease`（minify+shrinkResources+正式签名；**体积 18.6MB→1.77MB**）；签名由根目录 `signing.properties` 驱动，keystore `app/signing/clipdown.jks` **不入 git——务必备份（密码 clipdown2026，丢失无法升级签名）**；R8 反射 keep 见 proguard-rules.pro（ViewTree* 宿主绑定）
@@ -106,6 +106,7 @@
 - **清单地址用"最新发布固定链接"**：`https://github.com/<repo>/releases/latest/download/update.json` —— 不走 GitHub API，**不需要 token、不吃匿名速率限制**。代价是**发布仓库必须公开**：本仓库已于阶段 34 **转为 public**（用户决策），因此 APK 与清单直接发在主仓库
 - **国内网络注意（阶段 34 实测）**：本机所在网络**直连 github.com 超时**（需代理），模拟器既连不上 GitHub 也到不了主机代理 → 应用内更新在模拟器上必然失败；国内测试机若拉不到清单，把 `clipdown.updateManifestUrl` / `clipdown.updateApkUrl` 指向国内可达托管（Gitee Releases / 阿里云 OSS / 腾讯云 COS / 自建静态服务）即可，**无需改代码**；`clipdown.updateRepo` 仅用于发布脚本
 - **当前功能**：`v1.1.37（versionCode 42）` 已发布，核心为阶段 88 小红书笔记识别修复（2026-11 `noteData.data.noteData` 作用域 · `fileId → ci.xiaohongshu.com` 图片直链 · `originVideoKey → sns-video-bd` 视频直链 · `/404/sec` 失效守卫 · 媒体透传 Referer/Cookie/UA · 扩展与 WebView 探针同步）；阶段 89 文档复核、阶段 87 文档校准、阶段 86 GIF 修复均已纳入。测试基线 **205 例全绿**。**当前线上**：`v1.1.37（versionCode 42）`，2026-11-24 20:27 发布
+- **阶段 91/92 待发布**：手机设置直接扫码、电脑出标准二维码，手机不生成二维码；模拟器摄像头预览与正确 PIN 的 `paired:true` 已验证。小红书当前嵌套视频结构回归通过；Instagram 优先真实标签页 GraphQL/REST，App 首屏前注入请求钩子。无真机、无用户 Instagram Cookie，登录态端到端未验证。
 - **旧线上**：`v1.1.26（versionCode 31）`，2026-10-29 发布（含阶段 67：多端协同拓展 · Windows Edge / Chrome 浏览器官方扩展插件 + 手机局域网数据中枢【双向同步下载记录 + 共享网页登录态 Cookie + 快捷嗅探推送】；阶段 66：突破 Instagram 登录死循环与 Cookie 提取限制【方案 A 书签脚本 + 方案 B WebView 深度 Stealth 伪装】；阶段 65：全套视觉美学体系全面换新【神秘 · 紫色 · 黑暗 · 隐私】；阶段 64：通知栏下载进度断续与下载完成后仍显示正在下载中双重根因彻底根除；阶段 63：内置浏览器终极加固；阶段 62：Instagram 登录两步验证死循环根除）
 - **旧线上**：`v1.1.25（versionCode 30）`，2026-10-29 发布（含阶段 66：突破 Instagram 登录死循环与 Cookie 提取限制：【方案 A】手机浏览器书签脚本 (Bookmarklet) + DeepLink 协议 1 秒免电脑免复制回传；【方案 B】内置 WebView 深度 Stealth 伪装（DocumentStartScript 先发注入、Client Hints 对齐、WebGL Adreno 730 伪装、多窗口 2FA 弹窗修复与高频 Cookie Flush）；阶段 65：全套视觉美学体系全面换新【神秘 · 紫色 · 黑暗 · 隐私】· 黑曜秘境暗夜沉浸主题 · 神秘之眼与隐私护盾矢量桌面图标 · 256px 高清紫晶悬浮球 Logo · 全套暗黑紫夜 UI 组件与微光交互；阶段 64：通知栏下载进度断续与下载完成后仍显示正在下载中双重根因彻底根除；阶段 63：内置浏览器终极加固；阶段 62：Instagram 登录两步验证死循环根除）
 - **一键发布**：`bash scripts/publish-release.sh`（`--bump patch|minor|major|none`、`--notes "…"`、`--repo owner/name`、`--dry-run`、`--skip-build`、`--create-repo`）。它自增版本号 → `assembleRelease`+全量单测 → 生成 `build/dist/{clipdown-release.apk,update.json}`（含 sha256/sizeBytes）→ `gh release create --latest` 上传
@@ -124,6 +125,7 @@
 - **本轮未动**：`floatwindow/`（`ClipPopupContent`/`BubbleBar`）是独立的深色玻璃层，语义色值与令牌一致，若要统一需单独一轮
 
 ## 状态
+- 当前：**阶段 92 完成，待发布**——全量 **210 例**通过，模拟器扫码和局域网状态验证通过；Instagram 结构修复受无登录态限制，不得声称真机或登录态已验证。
 - 当前：**阶段 90 已完成并发布 v1.1.37（versionCode 42）**——阶段 88 的 小红书笔记识别修复正式上线。发布链路：`b8e41a1`（7 files, +613/-130）→ `publish-release.sh --bump patch`（1.1.36(41)→1.1.37(42)）→ `assembleRelease` + 全量单测通过 → GitHub Release `v1.1.37` latest。APK 1,981,313 bytes / SHA-256 `7ab03dd1…`；匿名 `update.json` HTTP 200（versionCode=42），APK HEAD 200 且长度一致。发布后提交版本号与文档、推送 main，并将 tag 同步到发布提交。真机/扩展端到端尚未复验。
 - 上轮：**阶段 89 已完成（纯文档复核，未发布）**——交付文档二次校准：看板切换到阶段 89；阶段 88 标注未发布；测试基线保持 205 例（parser 123 + downloader 52 + app 30）；线上仍为 `v1.1.36（versionCode 41）`。工作区现有 7 个修改文件、无新增未跟踪文件；阶段 88 的真机/扩展端到端复验仍未完成。本轮未改代码、未重跑测试、未提交 Git。
 - 上轮：**阶段 88 已完成（未发布）**——小红书笔记下载识别全部失效修复。四条根因：①主数据已切到 `__INITIAL_STATE__.noteData.data.noteData`，旧实现取页面第一个 `"imageList"` ±3000 字符窗口，常命中 `feed.undertakeNote[].noteCard`/推荐流，标题作者图片全错；②旧 `sns-webpic` 图片签名直链过期 403，必须按 `fileId` 生成 `https://ci.xiaohongshu.com/<fileId>?imageView2/format/jpeg`；③旧视频全页取首个 `"video"` 且只用签名 `masterUrl`，现优先 `video.consumer.originVideoKey` → `https://sns-video-bd.xhscdn.com/<key>`，再从 `stream.<codec>[].backupUrls[0] ?: masterUrl` 补清晰度；④失效笔记落 `/404/sec_...?source=xhs_sec_server`，页面含 `notFoundPage`/`error.code=300031`，旧 title 守卫抓不到。修法：`resolveNoteScope` 作用域收敛（`noteData.data.noteData` → `noteDetailMap` → 顶层 note → noteCard）· 媒体透传 `Referer+Cookie+UA` · 安全页显式判失效 · WebView 探针认 `imageList`/`noteDetailMap` · 扩展同步 `fileId → ci` 与 `originVideoKey`。主机真实页冒烟 2 图均 ci 直链 200/JPEG；单测 **205 例全绿**（parser 123 + downloader 52 + app 30）。真机/扩展端到端尚未复验。

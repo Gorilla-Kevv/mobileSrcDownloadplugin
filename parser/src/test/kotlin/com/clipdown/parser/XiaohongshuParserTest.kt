@@ -14,10 +14,28 @@ class XiaohongshuParserTest {
     private val parser = XiaohongshuParser()
 
     @Test
+    fun `当前 noteData 的 unicode URL 与嵌套视频容器都能解析`() {
+        val state = """
+            window.__INITIAL_STATE__={"noteData":{"data":{"noteData":{
+            "noteId":"6ac05cc4000000001b02d811","type":"video","title":"视频","user":{"nickName":"作者"},
+            "imageList":[{"fileId":"1040g2sg325rhi6bll8e05pfusldiphdfgafp2k8","url":"http:\u002F\u002Fsns-webpic-qc.xhscdn.com\u002F202612041803\u002Fa\u002F1040g2sg325rhi6bll8e05pfusldiphdfgafp2k8!h5_1080jpg"}],
+            "video":{"mediaV2":"{}","media":{"video":{"bizName":110},"stream":{"h264":[{"height":720,"masterUrl":"http:\u002F\u002Fsns-video-v2.xhscdn.com\u002Fstream\u002Fdemo.mp4"}]}},"consumer":{"originVideoKey":"pre_post\u002F1040g0cg325rhh8sik4705pfusldiphdfk5ot3kg"}}
+            }}}}
+        """.trimIndent()
+        val html = "<html><body><script>$state</script></body></html>"
+        val http = FakeHttp { url -> if (url == "https://www.xiaohongshu.com/") ok("home") else ok(html) }
+        val result = parser.parse(
+            "https://www.xiaohongshu.com/discovery/item/6ac05cc4000000001b02d811?xsec_token=T",
+            testContext(http)
+        )
+        assertEquals("https://sns-video-bd.xhscdn.com/pre_post/1040g0cg325rhh8sik4705pfusldiphdfk5ot3kg", result.media.first().url)
+        assertTrue(result.media.any { it.url == "http://sns-video-v2.xhscdn.com/stream/demo.mp4" })
+    }
+
+    @Test
     fun `canHandle 恒真 由路由层先行平台判定`() {
         assertTrue(parser.canHandle("anything"))
     }
-
     @Test
     fun `解析真实笔记页 提取图集与标题`() {
         val fixture = fixture("xhs_note.html")
@@ -511,3 +529,4 @@ class XiaohongshuParserTest {
     }
 
 }
+

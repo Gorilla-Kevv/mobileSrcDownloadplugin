@@ -24,6 +24,7 @@ object SyncManager {
     private const val KEY_PIN = "sync_pin"
     private const val KEY_PORT = "sync_port"
     private const val KEY_AUTO_START = "sync_auto_start"
+    private const val KEY_SCAN_CONFIRMED = "sync_scan_confirmed"
 
     const val DEFAULT_PORT = 8765
 
@@ -46,6 +47,12 @@ object SyncManager {
     private val _lastSyncTime = MutableStateFlow(0L)
     val lastSyncTime: StateFlow<Long> = _lastSyncTime.asStateFlow()
 
+    private val _isScanConfirmed = MutableStateFlow(false)
+    val isScanConfirmed: StateFlow<Boolean> = _isScanConfirmed.asStateFlow()
+
+    private val _pairedComputer = MutableStateFlow<String?>(null)
+    val pairedComputer: StateFlow<String?> = _pairedComputer.asStateFlow()
+
     fun init(context: Context) {
         val app = context.applicationContext
         appContext = app
@@ -57,6 +64,7 @@ object SyncManager {
             sp.edit().putString(KEY_PIN, pin).apply()
         }
         _pairingPin.value = pin
+        _isScanConfirmed.value = sp.getBoolean(KEY_SCAN_CONFIRMED, false)
         _port.value = sp.getInt(KEY_PORT, DEFAULT_PORT)
         refreshIp()
 
@@ -114,9 +122,22 @@ object SyncManager {
         val newPin = generatePin()
         _pairingPin.value = newPin
         appContext?.let {
-            getPrefs(it).edit().putString(KEY_PIN, newPin).apply()
+            getPrefs(it).edit().putString(KEY_PIN, newPin).putBoolean(KEY_SCAN_CONFIRMED, false).apply()
         }
+        _isScanConfirmed.value = false
+        _pairedComputer.value = null
         return newPin
+    }
+
+    fun confirmScannedComputer() {
+        _isScanConfirmed.value = true
+        _pairedComputer.value = null
+        appContext?.let { getPrefs(it).edit().putBoolean(KEY_SCAN_CONFIRMED, true).apply() }
+    }
+
+    fun markComputerConnected(address: String) {
+        if (!_isScanConfirmed.value) return
+        _pairedComputer.value = address
     }
 
     fun getConnectUrl(): String {

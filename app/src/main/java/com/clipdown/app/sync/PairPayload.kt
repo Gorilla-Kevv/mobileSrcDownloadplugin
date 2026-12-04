@@ -2,17 +2,11 @@ package com.clipdown.app.sync
 
 import java.net.URI
 import java.net.URLDecoder
+import java.net.URLEncoder
 
 /**
- * 电脑端扩展展示的「配对二维码」载荷。
- *
- * 方向约定（阶段 83 修正）：**电脑显示二维码、手机扫码**。
- *
- * 为什么二维码里装的是**手机自己的地址**：
- * 扩展是 MV3，没有监听端口的能力，手机扫完无法"回连电脑"。
- * 因此由电脑先用「自动搜寻 / 已连接」拿到手机的 `http://IP:PORT` 与 PIN，
- * 再把这对凭据编进二维码；手机扫到后即确认「本机就是被配对的这台手机」，
- * 立刻把配对态落库并提示成功。全程不需要电脑起服务，也不需要手机回连。
+ * 电脑扩展展示二维码，手机 App 用摄像头扫描后确认本机连接信息。
+ * MV3 扩展不能监听端口，因此实际数据连接始终是电脑主动访问手机的 SyncServer。
  *
  * 载荷格式（兼容两种键名）：
  * - `clipdown://pair?url=http://IP:PORT&pin=123456&token=...`（新，推荐）
@@ -25,9 +19,24 @@ data class PairPayloadData(
     val pin: String,
     /** 一次性配对令牌，仅用于展示与防误扫 */
     val token: String
-)
+) {
+    fun mismatchReason(actualUrl: String, actualPin: String): String? = when {
+        !pin.matches(Regex("\\d{6}")) -> "二维码缺少完整的 6 位 PIN"
+        phoneUrl.trimEnd('/') != actualUrl.trimEnd('/') -> "电脑记录的手机地址已变化，请点「刷新二维码」后重新扫描"
+        pin != actualPin -> "二维码中的 PIN 已过期，请在电脑刷新二维码后重新扫描"
+        else -> null
+    }
+}
 
 object PairPayload {
+
+    fun build(phoneUrl: String, pin: String): String? {
+        val url = phoneUrl.trim().trimEnd('/')
+        val normalizedPin = pin.trim()
+        if (!isValidHttpUrl(url) || !normalizedPin.matches(Regex("\\d{6}"))) return null
+        val encodedUrl = URLEncoder.encode(url, "UTF-8")
+        return "clipdown://pair?url=$encodedUrl&pin=$normalizedPin"
+    }
 
     /**
      * 解析扫码文本。只接受 `clipdown://pair`，其余形态返回 null，

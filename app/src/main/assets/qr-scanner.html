@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>
+    *{box-sizing:border-box}body{margin:0;background:#09060e;color:#f7f3ff;font:16px sans-serif}
+    main{padding:40px 24px;max-width:600px;margin:auto}h1{font-size:26px}
+    p{color:#baadc8;line-height:1.6}#preview{width:100%;aspect-ratio:3/4;object-fit:cover;background:#191220}
+    #status{color:#d8b4fe;margin:16px 0}button{width:100%;padding:16px;border:0;background:#8b5cf6;color:white;font-size:17px}
+  </style>
+</head>
+<body>
+<main>
+  <h1>扫描电脑二维码</h1>
+  <p>在电脑扩展中点「显示二维码」，用手机对准扫码。手机不会显示二维码。</p>
+  <video id="preview" autoplay playsinline muted></video>
+  <p id="status">正在启动摄像头…</p>
+  <button id="close">取消</button>
+  <canvas id="canvas" hidden></canvas>
+</main>
+<script src="jsqr.js"></script>
+<script>
+let stream = null;
+let active = true;
+const canvas = document.getElementById('canvas');
+const video = document.getElementById('preview');
+function status(text) { document.getElementById('status').textContent = text; }
+function stopClipDownScan() {
+  active = false;
+  if (stream) stream.getTracks().forEach(track => track.stop());
+}
+document.getElementById('close').onclick = () => { stopClipDownScan(); AndroidClose.close(); };
+async function startClipDownScan() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    status('请对准电脑上的二维码');
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    while (active) {
+      await new Promise(resolve => setTimeout(resolve, 180));
+      if (video.readyState < 2 || !video.videoWidth) continue;
+      const scale = Math.min(1, 960 / video.videoWidth);
+      canvas.width = Math.round(video.videoWidth * scale);
+      canvas.height = Math.round(video.videoHeight * scale);
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+      const qr = jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: 'dontInvert' });
+      if (qr && qr.data) {
+        stopClipDownScan();
+        ClipDownScanner.onResult(qr.data);
+        return;
+      }
+    }
+  } catch (error) {
+    status('摄像头启动失败：' + error.message + '。请检查相机权限，或改用「查看地址、PIN 与手动连接」。');
+    ClipDownScanner.onError(error.message);
+  }
+}
+startClipDownScan();
+</script>
+</body>
+</html>

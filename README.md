@@ -86,7 +86,7 @@ mobileSrcDownloadplugin/
 
 ## 四、能力一览
 
-> 当前线上版本：**v1.1.37（versionCode 42）** · 阶段 88 已随 v1.1.37 发布（阶段 90）· 单测基线 **205 例全绿**（parser 123 + downloader 52 + app 30）
+> 当前线上版本：**v1.1.37（versionCode 42）** · 阶段 91/92 待发布 · 单测基线 **210 例全绿**（parser 124 + downloader 52 + app 34）
 
 **解析**
 - 9 个平台解析器 + 通用网页兜底，SPI 注册表可插拔
@@ -97,6 +97,7 @@ mobileSrcDownloadplugin/
 - **X 混合推文（图 + 视频）全量解析**：公开接口只下发部分媒体时，按「缺哪一类补哪一类」由镜像补齐，并按 URL 去重合并（阶段 85）
 - **GIF 动图**：主通道与镜像通道都接受 `.gif`（不再硬过滤 mp4）；GIF 以 `image/gif` 入库到 `Pictures/`，相册可直接播放动图（阶段 86）
 - **小红书 2026-11 结构适配**：笔记数据限定在 `noteData.data.noteData` 作用域；图片按 `fileId` 生成 `ci.xiaohongshu.com` 长期直链，视频优先 `originVideoKey` → `sns-video-bd`；`/404/sec` 安全页明确判失效；媒体下载透传 Referer + Cookie + UA（阶段 88，已随 v1.1.37 发布）
+- **Instagram 页面响应解析**：优先使用当前标签页真实 GraphQL / REST 响应，支持图集和 Reel；登录态或平台风控仍可能要求用户重新登录（阶段 92）
 
 **下载**
 - 自研队列引擎：并发控制、暂停/继续/取消、指数退避重试
@@ -123,6 +124,7 @@ mobileSrcDownloadplugin/
 **跨端同步（手机 ↔ 电脑扩展）**
 - `extension/` 为 Edge / Chrome 官方扩展（MV3），支持 Cookie 共享、下载记录双向同步、页面注入一键下载
 - **配对方式：电脑显示二维码、手机扫**（扩展无监听端口能力，二维码内含手机地址 + PIN；手机扫码即完成配对）
+- 手机入口在「设置 → 电脑端插件与跨端同步 → 连接电脑 · 扫描电脑二维码」；手机不显示二维码，保留地址 / PIN 手动连接。
 - 备选：一键口令粘贴 / 局域网自动搜寻 / 手动填 IP + PIN
 
 ---

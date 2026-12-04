@@ -40,6 +40,11 @@
   },
   "content_scripts": [
     {
+      "matches": ["*://*.instagram.com/*"],
+      "js": ["content/instagram-network.js"],
+      "run_at": "document_start"
+    },
+    {
       "matches": [
         "*://*.x.com/*",
         "*://*.twitter.com/*",

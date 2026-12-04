@@ -60,8 +60,9 @@ class SyncServer(
     fun start() {
         if (serverSocket != null) return
         try {
-            serverSocket = ServerSocket(port).apply {
+            serverSocket = ServerSocket().apply {
                 reuseAddress = true
+                bind(java.net.InetSocketAddress("0.0.0.0", port))
             }
             Log.i(tag, "ClipDown LAN SyncServer started on port $port")
             acceptJob = serverScope.launch {
@@ -162,6 +163,7 @@ class SyncServer(
                 // 探活与状态检测（允许免 PIN 检测，但 paired 字段表明 PIN 是否匹配）
                 path == "/api/status" -> {
                     handleStatus(output, pinValid)
+                    if (pinValid) SyncManager.markComputerConnected(s.inetAddress?.hostAddress.orEmpty())
                 }
 
                 // 需要验证 PIN 的路由

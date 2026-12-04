@@ -7,6 +7,8 @@ import android.os.Looper
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.clipdown.app.data.CookieStore
 import com.clipdown.parser.model.Platform
 import org.json.JSONTokener
@@ -99,6 +101,9 @@ object WebViewHtmlFetcher {
                     domStorageEnabled = true
                     blockNetworkImage = true          // 不加载图片，加速出 HTML
                     userAgentString = if (desktop) DESKTOP_UA else uaFor(url)
+                }
+                if (url.contains("instagram.com") && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    WebViewCompat.addDocumentStartJavaScript(view, igDocumentStartHook, setOf(".*"))
                 }
                 view.webViewClient = object : WebViewClient() {
                     /**
@@ -242,6 +247,27 @@ object WebViewHtmlFetcher {
     }
 
     /** 注入 Instagram 网络请求钩子：把 GraphQL 与 API 响应暂存到 `window.__ig_pages`（幂等） */
+    private const val igDocumentStartHook = """
+(function(){
+if(window.__ig_pages)return;
+window.__ig_pages=[];
+var push=function(url,text){
+try{
+if(!text||typeof text!=='string'||text.length<30)return;
+var u=String(url||'');
+if(u.indexOf('graphql')>-1||u.indexOf('/api/v1/')>-1||u.indexOf('/media/')>-1||text.indexOf('video_versions')>-1||text.indexOf('image_versions2')>-1||text.indexOf('browser_native')>-1)window.__ig_pages.push(text);
+}catch(e){}
+};
+var open=XMLHttpRequest.prototype.open;
+XMLHttpRequest.prototype.open=function(method,url){
+var xhr=this;
+xhr.addEventListener('load',function(){try{if(xhr.status===200&&xhr.responseType!=='blob'&&xhr.responseType!=='arraybuffer')push(url,xhr.responseText);}catch(e){}});
+return open.apply(this,arguments);
+};
+if(window.fetch){var original=window.fetch;window.fetch=function(){var args=arguments;var request=args[0];var url=typeof request==='string'?request:(request&&request.url?request.url:'');return original.apply(this,args).then(function(response){try{if(response.ok)response.clone().text().then(function(text){push(url,text);}).catch(function(){});}catch(e){}return response;});};}
+})();
+"""
+
     private fun installIgHook(v: WebView) {
         v.evaluateJavascript(
             "(function(){" +
