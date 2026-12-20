@@ -1,9 +1,12 @@
 package com.clipdown.parser
 
 import com.clipdown.parser.parsers.XParser
+import okhttp3.Headers.Companion.headersOf
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class XParserTest {
 
@@ -81,13 +84,13 @@ class XParserTest {
             {"code":200,"message":"OK","tweet":{"id":"2094077925989515691","author":{"screen_name":"a"},
              "media":{"all":[{"type":"photo","url":"https://pbs.twimg.com/media/HUHaKxjW4AAKpQt.jpg?name=orig"}]}}}
         """.trimIndent()
-        val http = FakeHttp { req ->
+        val http = FakeHttp(route = { req ->
             when {
                 req.contains("syndication") -> ok(tweetResult)
                 req.contains("fxtwitter") -> ok(fx)
                 else -> notFound()
             }
-        }
+        })
         val r = parser.parse("https://x.com/a/status/2094077925989515691", testContext(http))
         val img = r.media.single()
         assertEquals("IMAGE", img.kind.name)
@@ -133,13 +136,13 @@ class XParserTest {
                ]}
              ]}}}
         """.trimIndent()
-        val http = FakeHttp { req ->
+        val http = FakeHttp(route = { req ->
             when {
                 req.contains("syndication") -> ok(syndication)
                 req.contains("fxtwitter") -> ok(fx)
                 else -> notFound()
             }
-        }
+        })
         val r = parser.parse("https://x.com/a/status/2094077925989515691", testContext(http))
 
         val videos = r.media.filter { it.kind.name == "VIDEO" }
@@ -166,13 +169,13 @@ class XParserTest {
                {"type":"photo","url":"https://pbs.twimg.com/media/BBB.jpg"}
             ]}}}
         """.trimIndent()
-        val http = FakeHttp { req ->
+        val http = FakeHttp(route = { req ->
             when {
                 req.contains("syndication") -> ok(syndication)
                 req.contains("fxtwitter") -> ok(fx)
                 else -> notFound()
             }
-        }
+        })
         val r = parser.parse("https://x.com/a/status/2094077925989515691", testContext(http))
         assertTrue(r.media.any { it.kind.name == "VIDEO" })
         assertTrue("缺图片时应由镜像补图", r.media.any { it.kind.name == "IMAGE" })
@@ -328,5 +331,232 @@ class XParserTest {
         val gif = r.media.single()
         assertEquals("image/gif", gif.mimeType)
         assertEquals("gif", gif.container)
+    }
+
+    // ── 阶段 94：主接口超时/403 时仍须走多镜像链路 ────────────────────────────
+
+    @Test
+    fun `主接口网络异常时继续降级到 fxTwitter`() {
+        val fx = """
+            {"code":200,"tweet":{"text":"fallback tweet","author":{"name":"Fallback"},
+             "media":{"all":[{"type":"video","url":"https://video.twimg.com/fallback.mp4"}]}}}
+        """.trimIndent()
+        val logs = mutableListOf<String>()
+        val http = FakeHttp(route = { req ->
+            when {
+                req.contains("syndication") -> throw IOException("upstream timeout")
+                req.contains("fxtwitter") -> ok(fx)
+                else -> notFound()
+            }
+        })
+        val result = parser.parse(
+            "https://x.com/a/status/2094077925989515691",
+            testContext(http, logs = logs)
+        )
+
+        assertEquals("https://video.twimg.com/fallback.mp4", result.media.single().url)
+        assertEquals("Fallback", result.author)
+        assertTrue("日志应记录主接口异常: $logs", logs.any { it.contains("syndication") && it.contains("timeout") })
+    }
+
+    @Test
+    fun `主接口和 fxTwitter 均403时降级到 vxTwitter`() {
+        val cloudflare = "<html><title>Just a moment...</title>cloudflare challenge</html>"
+        val vx = """
+            {"tweetID":"2094077925989515691","text":"vx fallback",
+             "user_name":"VX Author","user_screen_name":"vx_author",
+             "media_extended":[{"type":"video","url":"https://video.twimg.com/vx.mp4",
+             "thumbnail_url":"https://pbs.twimg.com/vx.jpg","duration_millis":12345}]}
+        """.trimIndent()
+        val html403 = ok(cloudflare, headersOf("Content-Type", "text/html"), code = 403)
+        val http = FakeHttp(route = { req ->
+            when {
+                req.contains("syndication") -> html403
+                req.contains("fxtwitter") -> html403
+                req.contains("vxtwitter") -> ok(vx, headersOf("Content-Type", "application/json"))
+                else -> notFound()
+            }
+        })
+        val logs = mutableListOf<String>()
+        val result = parser.parse(
+            "https://x.com/a/status/2094077925989515691",
+            testContext(http, logs = logs)
+        )
+
+        assertEquals("https://video.twimg.com/vx.mp4", result.media.single().url)
+        assertEquals("VX Author", result.author)
+        assertTrue("日志应记录 fxTwitter 403: $logs", logs.any { it.contains("fxTwitter") && it.contains("403") })
+        assertTrue("日志应识别 Cloudflare HTML: $logs", logs.any { it.contains("Cloudflare", ignoreCase = true) })
+    }
+
+    @Test
+    fun `vxTwitter 请求使用普通客户端 UA 而不是浏览器 UA`() {
+        val vx = """
+            {"tweetID":"2094077925989515691","text":"ua check","user_name":"A",
+             "media_extended":[{"type":"video","url":"https://video.twimg.com/ua.mp4"}]}
+        """.trimIndent()
+        var vxUa = ""
+        val http = FakeHttp(
+            route = { req ->
+                when {
+                    req.contains("syndication") -> ok("""{"text":"no media","user":{"name":"A"}}""")
+                    req.contains("fxtwitter") -> notFound()
+                    req.contains("vxtwitter") -> ok(vx, headersOf("Content-Type", "application/json"))
+                    else -> notFound()
+                }
+            },
+            inspect = { url, headers ->
+                if (url.contains("vxtwitter")) vxUa = headers["User-Agent"].orEmpty()
+            }
+        )
+        parser.parse("https://x.com/a/status/2094077925989515691", testContext(http))
+
+        assertTrue("应使用普通客户端 UA: $vxUa", vxUa.startsWith("okhttp/"))
+        assertFalse("不能伪装 Android WebView: $vxUa", vxUa.contains("Mozilla/"))
+    }
+
+    @Test
+    fun `主接口只给图片且 fxTwitter 403时由 vxTwitter 补齐视频`() {
+        val syndication = """
+            {"text":"mixed","user":{"name":"M"},
+             "entities":{"media":[{"type":"photo"},{"type":"video"}]},
+             "photos":[{"url":"https://pbs.twimg.com/media/MIXED.jpg"}]}
+        """.trimIndent()
+        val vx = """
+            {"tweetID":"2094077925989515691","text":"mixed","user_name":"M",
+             "media_extended":[
+               {"type":"image","url":"https://pbs.twimg.com/media/MIXED.jpg"},
+               {"type":"video","url":"https://video.twimg.com/mixed.mp4"}
+             ]}
+        """.trimIndent()
+        val http = FakeHttp(route = { req ->
+            when {
+                req.contains("syndication") -> ok(syndication)
+                req.contains("fxtwitter") -> ok("blocked", code = 403)
+                req.contains("vxtwitter") -> ok(vx, headersOf("Content-Type", "application/json"))
+                else -> notFound()
+            }
+        })
+        val result = parser.parse("https://x.com/a/status/2094077925989515691", testContext(http))
+
+        assertEquals(1, result.media.count { it.kind.name == "IMAGE" })
+        assertEquals(1, result.media.count { it.kind.name == "VIDEO" })
+        assertTrue("警告应说明补齐: ${result.warning}", result.warning?.contains("补齐") == true)
+    }
+
+    @Test
+    fun `主接口与 fxTwitter 都只给图片时继续用 vxTwitter 补齐视频`() {
+        val syndication = """
+            {"text":"mixed","user":{"name":"M"},
+             "entities":{"media":[{"type":"photo"},{"type":"video"}]},
+             "photos":[{"url":"https://pbs.twimg.com/media/SAME.jpg"}]}
+        """.trimIndent()
+        val fx = """
+            {"code":200,"tweet":{"text":"mixed","media":{"all":[
+              {"type":"photo","url":"https://pbs.twimg.com/media/SAME.jpg"}
+            ]}}}
+        """.trimIndent()
+        val vx = """
+            {"tweetID":"2094077925989515691","text":"mixed","user_name":"M",
+             "media_extended":[
+               {"type":"image","url":"https://pbs.twimg.com/media/SAME.jpg"},
+               {"type":"video","url":"https://video.twimg.com/only-vx.mp4"}
+             ]}
+        """.trimIndent()
+        val http = FakeHttp(route = { req ->
+            when {
+                req.contains("syndication") -> ok(syndication)
+                req.contains("fxtwitter") -> ok(fx)
+                req.contains("vxtwitter") -> ok(vx, headersOf("Content-Type", "application/json"))
+                else -> notFound()
+            }
+        })
+        val result = parser.parse("https://x.com/a/status/2094077925989515691", testContext(http))
+
+        assertEquals(1, result.media.count { it.kind.name == "IMAGE" })
+        assertEquals(1, result.media.count { it.kind.name == "VIDEO" })
+        assertTrue(result.warning?.contains("vxTwitter") == true)
+    }
+
+    @Test
+    fun `fxTwitter 无 variants 但有顶层 url 时仍能解析视频`() {
+        val fx = """
+            {"code":200,"tweet":{"text":"direct","author":{"name":"Direct"},
+             "media":{"all":[{"type":"video","url":"https://video.twimg.com/direct.mp4"}]}}}
+        """.trimIndent()
+        val http = FakeHttp(route = { req ->
+            when {
+                req.contains("syndication") -> ok("""{"text":"no media"}""")
+                req.contains("fxtwitter") -> ok(fx)
+                else -> notFound()
+            }
+        })
+        val result = parser.parse("https://x.com/a/status/2094077925989515691", testContext(http))
+
+        assertEquals("https://video.twimg.com/direct.mp4", result.media.single().url)
+        assertEquals("VIDEO", result.media.single().kind.name)
+    }
+
+    @Test
+    fun `vxTwitter 只有 mediaURLs 时也能兜底`() {
+        val vx = """
+            {"tweetID":"2094077925989515691","text":"urls","user_name":"Urls",
+             "mediaURLs":["https://pbs.twimg.com/media/ONLY.jpg"]}
+        """.trimIndent()
+        val http = FakeHttp(route = { req ->
+            when {
+                req.contains("syndication") -> ok("""{"text":"no media"}""")
+                req.contains("fxtwitter") -> notFound()
+                req.contains("vxtwitter") -> ok(vx, headersOf("Content-Type", "application/json"))
+                else -> notFound()
+            }
+        })
+        val result = parser.parse("https://x.com/a/status/2094077925989515691", testContext(http))
+
+        assertEquals("https://pbs.twimg.com/media/ONLY.jpg?name=orig", result.media.single().url)
+    }
+
+    @Test
+    fun `vxTwitter 媒体对象缺少 url 时跳过而不崩溃`() {
+        val vx = """
+            {"tweetID":"2094077925989515691","text":"partial","user_name":"Partial",
+             "media_extended":[
+               {"type":"video","thumbnail_url":"https://pbs.twimg.com/thumb.jpg"},
+               {"type":"video","url":"https://video.twimg.com/valid.mp4"}
+             ]}
+        """.trimIndent()
+        val http = FakeHttp(route = { req ->
+            when {
+                req.contains("syndication") -> notFound()
+                req.contains("fxtwitter") -> notFound()
+                req.contains("vxtwitter") -> ok(vx, headersOf("Content-Type", "application/json"))
+                else -> notFound()
+            }
+        })
+        val result = parser.parse("https://x.com/a/status/2094077925989515691", testContext(http))
+
+        assertEquals("https://video.twimg.com/valid.mp4", result.media.single().url)
+    }
+
+    @Test
+    fun `所有通道失败时给出可操作文案且不把原始403直接抛给用户`() {
+        val html403 = ok("<html>Just a moment...</html>", headersOf("Content-Type", "text/html"), code = 403)
+        val logs = mutableListOf<String>()
+        val http = FakeHttp(route = { req ->
+            when {
+                req.contains("syndication") -> html403
+                req.contains("fxtwitter") -> html403
+                req.contains("vxtwitter") -> html403
+                else -> notFound()
+            }
+        })
+        val err = runCatching {
+            parser.parse("https://x.com/a/status/2094077925989515691", testContext(http, logs = logs))
+        }.exceptionOrNull()
+        val message = err?.message.orEmpty()
+
+        assertTrue("应给出可操作文案: $message", message.contains("暂时不可用") && message.contains("重试"))
+        assertFalse("不能把原始 HTTP 403 直接展示给用户: $message", message.contains("403"))
+        assertTrue("日志必须保留真实状态供排查: $logs", logs.any { it.contains("403") })
     }
 }

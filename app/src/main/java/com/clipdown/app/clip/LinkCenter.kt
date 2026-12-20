@@ -20,6 +20,22 @@ enum class LinkSource(val label: String) {
     PC_SYNC("PC插件同步")
 }
 
+/**
+ * 链接来源的消费策略。
+ *
+ * 应用前台内的读取/粘贴由首页自己解析，绝不能再广播给后台悬浮窗，
+ * 否则同一链接会被解析两次、提前自动下载，并在首页显示「已解析过」。
+ */
+object ClipboardIntent {
+    fun shouldAutoSubmit(source: LinkSource): Boolean = when (source) {
+        // FOREGROUND_CLIP / MANUAL 由当前页面直接解析；SHARE 会打开首页并自动聚焦解析，
+        // 同样不能交给后台悬浮窗，否则同一条链接会被抢先自动下载一次。
+        LinkSource.FOREGROUND_CLIP, LinkSource.MANUAL, LinkSource.SHARE -> false
+        LinkSource.GATE_CLIP, LinkSource.ACCESSIBILITY,
+        LinkSource.PC_SYNC -> true
+    }
+}
+
 /** 一条被识别出的候选链接 */
 data class DetectedLink(
     val url: String,

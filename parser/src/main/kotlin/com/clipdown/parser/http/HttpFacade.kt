@@ -27,6 +27,17 @@ interface HttpFacade {
         followRedirects: Boolean = true
     ): HttpResponse
 
+    /**
+     * 带单次总超时的 GET。默认实现保持测试替身兼容；
+     * 真实实现应把该超时下沉到 HTTP 客户端，避免失效镜像把整条解析链路拖到全局超时。
+     */
+    fun getWithTimeout(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutMs: Long,
+        followRedirects: Boolean = true
+    ): HttpResponse = get(url, headers, followRedirects)
+
     fun post(
         url: String,
         jsonBody: String,
@@ -66,12 +77,35 @@ class OkHttpFacade(
         .build()
 
     override fun get(url: String, headers: Map<String, String>, followRedirects: Boolean): HttpResponse {
+        return executeGet(client, url, headers, followRedirects)
+    }
+
+    override fun getWithTimeout(
+        url: String,
+        headers: Map<String, String>,
+        timeoutMs: Long,
+        followRedirects: Boolean
+    ): HttpResponse {
+        val bounded = client.newBuilder()
+            .callTimeout(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            .connectTimeout(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            .build()
+        return executeGet(bounded, url, headers, followRedirects)
+    }
+
+    private fun executeGet(
+        target: OkHttpClient,
+        url: String,
+        headers: Map<String, String>,
+        followRedirects: Boolean
+    ): HttpResponse {
         val req = Request.Builder()
             .url(url)
             .apply { headers.forEach { (k, v) -> header(k, v) } }
             .get()
             .build()
-        val c = if (followRedirects) client else client.newBuilder().followRedirects(false).build()
+        val c = if (followRedirects) target else target.newBuilder().followRedirects(false).build()
         return c.newCall(req).execute().use { resp ->
             HttpResponse(resp.code, runCatching { resp.body?.string() }.getOrNull(), resp.headers, resp.request.url.toString())
         }

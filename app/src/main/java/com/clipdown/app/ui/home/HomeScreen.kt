@@ -158,9 +158,8 @@ fun HomeScreen(
             }
             val app = context.applicationContext as? ClipDownApp
             val seenSnapshot = app?.settings?.seenLinks?.first() ?: emptySet()
-            // 阶段 82：三源查重（内存快照 / 已完成任务 / 长期 seen_links 表）统一走 SeenLinkGuard，
-            // 不再在页面里手抄三行比对——任何一处忘记接 dedupKey 都会让「已解析」提示失真。
-            isDuplicateParse = withContext(Dispatchers.IO) {
+            // 查重必须在解析前完成，并保留到本轮解析结束；不能沿用上一轮结果。
+            val alreadySeen = withContext(Dispatchers.IO) {
                 SeenLinkGuard.isSeen(link.url, seenSnapshot)
             }
 
@@ -179,7 +178,7 @@ fun HomeScreen(
                     )
                     already
                 }
-                if (seenAfter) isDuplicateParse = true
+                isDuplicateParse = alreadySeen || seenAfter
                 if (isDuplicateParse) {
                     Toast.makeText(context, "该链接此前已解析过", Toast.LENGTH_SHORT).show()
                 }
@@ -210,7 +209,7 @@ fun HomeScreen(
             }
             val app = context.applicationContext as? ClipDownApp
             val seenSnapshot = app?.settings?.seenLinks?.first() ?: emptySet()
-            isDuplicateParse = withContext(Dispatchers.IO) {
+            val alreadySeen = withContext(Dispatchers.IO) {
                 SeenLinkGuard.isSeen(url, seenSnapshot)
             }
 
@@ -234,7 +233,7 @@ fun HomeScreen(
                     )
                     already
                 }
-                if (seenAfter) isDuplicateParse = true
+                isDuplicateParse = alreadySeen || seenAfter
                 if (isDuplicateParse) {
                     Toast.makeText(context, "该链接此前已解析过", Toast.LENGTH_SHORT).show()
                 }

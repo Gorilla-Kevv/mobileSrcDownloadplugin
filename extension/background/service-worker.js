@@ -5,6 +5,7 @@
 
 importScripts("../shared/pairing.js");
 importScripts("../shared/instagram.js");
+importScripts("../shared/x.js");
 
 const { sanitizePhoneUrl, connectionErrorForStatus, requirePairedStatus } = ClipDownPairing;
 
@@ -695,39 +696,8 @@ async function resolveMediaForPlatform(targetUrl, inpageData, senderTabId = null
     const match = targetUrl.match(/\/status\/(\d+)/);
     if (match) {
       const tweetId = match[1];
-      try {
-        const resp = await fetch(`https://api.fxtwitter.com/status/${tweetId}`, {
-          signal: AbortSignal.timeout(6000)
-        });
-        if (resp.ok) {
-          const json = await resp.json();
-          const tweet = json.tweet;
-          if (tweet && tweet.media) {
-            const videos = (tweet.media.videos || []).map(v => ({
-              url: v.url,
-              type: "video",
-              label: `视频 (MP4)`,
-              ext: "mp4"
-            }));
-            const images = (tweet.media.photos || []).map((p, idx) => ({
-              url: p.url + (p.url.includes("?") ? "&name=orig" : "?name=orig"),
-              type: "image",
-              label: `原图 ${idx + 1}`,
-              ext: "jpg"
-            }));
-            return {
-              platform: "x",
-              platformName: "X (Twitter)",
-              title: tweet.text ? tweet.text.substring(0, 50) : "X_Tweet",
-              author: tweet.author ? tweet.author.name : "",
-              cover: tweet.media.photos?.[0]?.url || tweet.author?.avatar_url,
-              items: [...videos, ...images]
-            };
-          }
-        }
-      } catch (e) {
-        console.warn("FxTwitter fetch failed, falling back to inpage data", e);
-      }
+      const resolved = await globalThis.ClipDownX.parseTweet(tweetId);
+      if (resolved) return resolved;
     }
   }
 

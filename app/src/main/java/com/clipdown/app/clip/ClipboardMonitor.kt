@@ -70,6 +70,7 @@ object ClipboardMonitor {
      * @return 读到的文本；受限时返回 null
      */
     fun readAndSubmit(source: LinkSource): String? {
+        if (!ClipboardIntent.shouldAutoSubmit(source)) return readText()
         val text = readText() ?: return null
         if (text == lastRead) return text
         lastRead = text
@@ -81,7 +82,8 @@ object ClipboardMonitor {
     fun readAndSubmitForce(): String? {
         val text = readText() ?: return null
         lastRead = text
-        return LinkCenter.submit(text, LinkSource.MANUAL, force = true)?.let { text }
+        // 前台手动读取只负责把文本交回首页/主页页，不广播给后台流水线
+        return text
     }
 
     /** 读取剪贴板文本；Android 10+ 非前台场景会返回 null 或空串 */

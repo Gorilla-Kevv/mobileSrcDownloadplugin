@@ -68,6 +68,7 @@ import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.savedstate.SavedStateRegistryOwner
 import com.clipdown.app.clip.ClipGateActivity
+import com.clipdown.app.clip.ClipboardIntent
 import com.clipdown.app.clip.DedupeWindows
 import com.clipdown.app.clip.LinkCenter
 import com.clipdown.app.clip.SeenLinkGuard
@@ -582,6 +583,8 @@ class FloatingWindowService : Service() {
                 // 服务重启时 replay=1 会把上一条旧链接重播进来（例如长按关闭气泡前识别过的
                 // 那条），重新打开气泡就会立刻弹"已解析过，是否要再次解析"——旧链接直接忽略
                 if (link.detectedAtMillis < startedAtMs) return@onEach
+                // 前台 App 内的粘贴/读取由首页自行解析，不能在这里抢先自动下载并写入查重记录
+                if (!ClipboardIntent.shouldAutoSubmit(link.source)) return@onEach
 
                 val wasManual = manualRecognize
                 manualRecognize = false

@@ -1,16 +1,16 @@
 # PROGRESS
 
 ## 进度看板
-- 当前正在开发任务：**无阻塞开发任务；阶段 93 已发布 v1.1.38（versionCode 43）**
-- 上一阶段：阶段 89 交付文档复核；阶段 88 小红书笔记下载识别修复（noteData 作用域 · ci/originVideoKey 长期直链 · 404 守卫）；阶段 87 交付文档全量校准；阶段 86 GIF 动图解析与下载修复
-- 下一阶段任务：真机与真实浏览器复验扫码、局域网及 Instagram 登录态解析
+- 当前正在开发任务：**阶段 94 已完成（未发布）：X 多镜像降级与首页粘贴自动下载竞态修复**
+- 上一阶段：阶段 93 发布 v1.1.38；阶段 91/92 修复电脑出码/手机扫码、局域网直连与小红书/Instagram 解析
+- 下一阶段任务：发布阶段 94，并在真机与真实浏览器复验 X 镜像、首页粘贴、扫码与 Instagram 登录态解析
 - 可提前进行的任务：加载更多透传 cursor 减少重扫
 - 未完成的任务：阶段 88 真机 App 与浏览器扩展端到端复验；IG 主页实测；XHS 主页回归（会话 Cookie 已失效，非代码问题）；其他平台主页；应用内更新真机端到端验证；`content-script.js` 单文件过大（需先引入扩展构建步骤再拆）
-- 测试基线：parser **124 例** + downloader **52 例** + app **34 例**全绿（共 **210 例**）
+- 测试基线：parser **133 例** + downloader **52 例** + app **36 例**全绿（共 **221 例**）
 - 当前线上版本：**v1.1.38（versionCode 43）**，2026-12-04 18:49 发布
 - 说明：BY ZCode / Qoder / Antigravity（本项目全程编码系 agent，含前序会话）；历史"修复 8/9/10/11/12"已并入对应阶段条目（8→16、9→18、10 系列→22-25、11→28、12→29）
 - 旧编号对照：原阶段 9/10 时间交错重排为 10/11；原 12-18→13-19；原 19/20→20/21；原 20 返工→21；原修复 10 系列→22-25；原 21a→26、原 21b→27；原修复 11→28；原修复 12→29；本 session 新增阶段 30（release 装机冒烟+新坑 14）
-- 本次文档更新时间：12.04 18:49
+- 本次文档更新时间：12.20 19:38
 
 ## 阶段 1 应用完整实现（三模块/解析内核/下载引擎/四通道/悬浮窗） [计划时间：09.25 20:00 BY ZCode][完成时间：09.26 17:36 BY ZCode]
 - 已完成：
@@ -2262,3 +2262,20 @@
 - 线上：GitHub Release `v1.1.38` 已设为 latest；匿名下載 `update.json` 返回 `versionCode=43 / versionName=1.1.38`；APK 最终 HTTP 200，`Content-Length=2040385`。
 - 边界：扫码与局域网只做了模拟器验证；未做真机、扩展实机与 Instagram 登录态端到端验证。
 - 本次文档更新时间：12.04 18:49 [BY Codex]
+
+## 阶段 94 X 多镜像降级与首页粘贴自动下载竞态修复 [计划时间：12.20 18:30 BY Codex][完成时间：12.20 19:38 BY Codex]
+- 背景：X syndication 经常超时或返回 403/Cloudflare 页面，旧实现直接中断，镜像能力几乎不可用；首页读取/粘贴链接时又会广播给后台悬浮窗，导致后台抢先解析并自动下载，随后首页误报「此前已解析过」。
+- 已完成：
+  1. `XParser` 改为分级降级：先请求 syndication（3.5 秒超时），异常时依次尝试 `api.fxtwitter.com` 与 `api.vxtwitter.com`（各 6 秒超时）。超时、403、Cloudflare HTML、空响应、非 JSON 均记录诊断并继续下一通道；全部失败时给出可操作文案，不直接暴露原始 HTTP 403。
+  2. 保留「缺哪一类补哪一类」的混合媒体补齐：主接口或 fxTwitter 只有图片、缺少视频时继续请求 vxTwitter；兼容 fxTwitter `media.all` / `media.videos + media.photos` / 顶层 `url`，以及 vxTwitter `media_extended` / `mediaURLs`，并按 URL 去重。vxTwitter 请求改用普通客户端 UA（`okhttp/4.12.0`），避免 Chrome UA 触发 Cloudflare 403；媒体对象缺 `url` 时安全跳过。
+  3. `HttpFacade` 新增 `getWithTimeout(...)`，主接口与镜像请求不再因单一上游长时间阻塞。
+  4. 首页竞态修复：`ClipboardIntent.shouldAutoSubmit` 明确消费策略，`FOREGROUND_CLIP` / `MANUAL` / `SHARE` 不再广播给后台悬浮窗；`FloatingWindowService` 同步过滤这些来源；`HomeScreen` 在解析前记录 `alreadySeen`，解析结束后统一计算重复标记，避免沿用上一轮状态。
+  5. 浏览器扩展同步双镜像：新增 `extension/shared/x.js`，`service-worker.js` 的 X 分支复用 `parseFx` / `parseVx`，并补 `api.vxtwitter.com` 权限与 `mediaURLs` 兜底。
+- 改动文件：`parser/src/main/kotlin/com/clipdown/parser/http/HttpFacade.kt`、`parser/src/main/kotlin/com/clipdown/parser/parsers/XParser.kt`、`parser/src/test/kotlin/com/clipdown/parser/FakeHttp.kt`、`parser/src/test/kotlin/com/clipdown/parser/XParserTest.kt`、`app/src/main/java/com/clipdown/app/clip/ClipboardMonitor.kt`、`app/src/main/java/com/clipdown/app/clip/LinkCenter.kt`、`app/src/main/java/com/clipdown/app/floatwindow/FloatingWindowService.kt`、`app/src/main/java/com/clipdown/app/ui/home/HomeScreen.kt`、`app/src/test/java/com/clipdown/app/clip/ClipboardIntentTest.kt`、`extension/shared/x.js`、`extension/background/service-worker.js`、`extension/manifest.json`、`scripts/test-x.js`。
+- 验证：
+  - Gradle 全量单测通过：parser **133** + downloader **52** + app **36** = **221 例**；`:app:assembleDebug` 成功。
+  - 扩展测试：`node scripts/test-x.js`、`node scripts/test-instagram.js`、`node scripts/test-pairing.js`（6 例）通过；`x.js` 与 `service-worker.js` 语法检查通过。
+  - 主机真实网络冒烟：测试推文 syndication 超时，fxTwitter 返回 200 JSON，vxTwitter 普通客户端 UA 返回 200 JSON、Chrome UA 返回 Cloudflare 403；Android 端主机 JShell 冒烟在主接口超时后由 fxTwitter 解析出 3 个视频清晰度。
+- 边界：当前 `adb devices` 为空，**未做真机/模拟器端到端验证**；扩展的 Node 测试只能证明请求携带了自定义 UA，Chrome 扩展 fetch 是否实际发送该请求头仍需真实浏览器验证，若被忽略后续需评估 `declarativeNetRequest` 或其他中转方案。
+- 发布状态：本轮尚未提交、尚未发布；当前线上仍为 `v1.1.38（versionCode 43）`。
+- 本次文档更新时间：12.20 19:38 [BY Codex]

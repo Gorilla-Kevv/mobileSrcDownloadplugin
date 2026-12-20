@@ -7,9 +7,15 @@ import com.clipdown.parser.spi.ParseContext
 import okhttp3.Headers
 import okhttp3.Headers.Companion.headersOf
 
-/** 测试用假 HTTP 层：按 URL 路由到预置响应 */
-class FakeHttp(private val route: (String) -> HttpResponse) : HttpFacade {
-    override fun get(url: String, headers: Map<String, String>, followRedirects: Boolean): HttpResponse = route(url)
+/** 测试用假 HTTP 层：按 URL 路由到预置响应，并可检查请求头 */
+class FakeHttp(
+    private val inspect: (String, Map<String, String>) -> Unit = { _, _ -> },
+    private val route: (String) -> HttpResponse
+) : HttpFacade {
+    override fun get(url: String, headers: Map<String, String>, followRedirects: Boolean): HttpResponse {
+        inspect(url, headers)
+        return route(url)
+    }
     override fun post(url: String, jsonBody: String, headers: Map<String, String>): HttpResponse = route(url)
     override fun postForm(url: String, formBody: String, headers: Map<String, String>): HttpResponse = route(url)
     override fun head(url: String, headers: Map<String, String>): HttpResponse = route(url)

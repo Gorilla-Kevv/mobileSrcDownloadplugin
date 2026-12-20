@@ -12,6 +12,7 @@ import com.clipdown.parser.spi.ParserDsl
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -40,6 +41,97 @@ class XParser : PlatformParser {
         val tweetId = idRegex.find(url)?.groupValues?.getOrNull(1)
             ?: throw ParseException("无法从链接中提取推文 ID", platform, retryable = false)
 
+        val media = mutableListOf<MediaItem>()
+        val diagnostics = mutableListOf<String>()
+        val primary = fetchSyndication(tweetId, ctx, diagnostics)
+        if (primary != null) {
+            media += primary.media
+        }
+
+        // 阶段 94：主接口超时/403 时继续降级，不再把异常直接抛给上层。
+        // 主接口 200 但媒体缺失（敏感/旧推文/混合推文）也走同一套镜像补齐。
+        val needsMirror = primary == null || primary.needsFallback
+        var mirrorName: String? = null
+        var mirrorMetadata: Metadata? = null
+        var mirrorAdded = 0
+        if (needsMirror) {
+            fun applyMirror(mirror: MirrorResult?) {
+                if (mirror == null) return
+                val added = mergeMissingMedia(media, mirror.media)
+                if (added > 0) {
+                    mirrorName = if (mirrorName == null) mirror.name else "$mirrorName + ${mirror.name}"
+                    mirrorMetadata = mirrorMetadata ?: mirror.metadata
+                    mirrorAdded += added
+                }
+            }
+
+            applyMirror(fetchFx(tweetId, ctx, diagnostics))
+            if (mirrorStillNeeded(primary, media)) {
+                applyMirror(fetchVx(tweetId, ctx, diagnostics))
+            }
+        }
+        diagnostics.forEach { ctx.log(id, it) }
+
+        if (media.isEmpty()) {
+            val sensitive = primary?.sensitive == true
+            val hasMediaEntity = primary?.hasMediaEntity == true
+            throw ParseException(
+                when {
+                    sensitive -> "该推文带有敏感内容标记，所有公开镜像均暂时无法获取媒体，请稍后重试"
+                    hasMediaEntity -> "推文媒体被公开接口隐藏，备用镜像暂时不可用，请稍后重试"
+                    else -> "该推文没有可下载的媒体，或所有公开解析通道暂时不可用，请稍后重试"
+                },
+                platform
+            )
+        }
+
+        val metadata = primary?.metadata ?: mirrorMetadata ?: Metadata()
+        val warning = when {
+            mirrorName != null && media.size == mirrorAdded ->
+                "公开接口暂时不可用，已由备用镜像 $mirrorName 获取"
+            mirrorName != null && mirrorAdded > 0 ->
+                "公开接口只返回了部分媒体，已由备用镜像 $mirrorName 补齐 $mirrorAdded 项"
+            else -> null
+        }
+        return ParserDsl.result(
+            platform = platform,
+            resolverId = id,
+            sourceUrl = url,
+            media = media,
+            title = metadata.title?.take(60),
+            author = metadata.author,
+            cover = media.firstOrNull { it.kind == MediaKind.IMAGE }?.url,
+            source = if (primary != null) ParseSource.OFFICIAL else ParseSource.LOCAL,
+            warning = warning
+        )
+    }
+
+    private data class Metadata(
+        val title: String? = null,
+        val author: String? = null
+    )
+
+    private data class PrimaryResult(
+        val media: List<MediaItem>,
+        val metadata: Metadata,
+        val sensitive: Boolean,
+        val hasMediaEntity: Boolean,
+        val needsFallback: Boolean,
+        val expectedPhoto: Boolean,
+        val expectedMotion: Boolean
+    )
+
+    private data class MirrorResult(
+        val name: String,
+        val media: List<MediaItem>,
+        val metadata: Metadata
+    )
+
+    private fun fetchSyndication(
+        tweetId: String,
+        ctx: ParseContext,
+        diagnostics: MutableList<String>
+    ): PrimaryResult? {
         val token = guestToken(tweetId)
         val api = "https://cdn.syndication.twimg.com/tweet-result?id=$tweetId&lang=zh-cn&token=$token"
         val headers = ctx.headersFor(platform) + mapOf(
@@ -48,18 +140,25 @@ class XParser : PlatformParser {
             "Accept" to "application/json"
         )
 
-        val resp = runCatching { ctx.http.get(api, headers) }
-            .getOrElse { throw ParseException("网络请求失败：${it.message}", platform) }
-        val body = resp.body
-            ?: throw ParseException("公开接口返回空数据", platform)
-        if (resp.code == 404) {
-            // 实测（2026-10）：tweet-result 对已删除/较老的推文返回 404 HTML 页
-            throw ParseException("推文不存在、已删除或超出公开接口的覆盖范围", platform, retryable = false)
+        val resp = runCatching { ctx.http.getWithTimeout(api, headers, PRIMARY_TIMEOUT_MS) }.getOrElse {
+            diagnostics += "syndication 请求异常: ${it.message ?: it.javaClass.simpleName}"
+            return null
         }
-        if (resp.code >= 400) throw ParseException("公开接口返回 ${resp.code}", platform)
+        val body = resp.body
+        if (resp.code >= 400) {
+            diagnostics += "syndication HTTP ${resp.code}${cloudflareNote(resp)}"
+            return null
+        }
+        if (body.isNullOrBlank()) {
+            diagnostics += "syndication 返回空响应"
+            return null
+        }
 
         val root = runCatching { json.parseToJsonElement(body).jsonObject }
-            .getOrElse { throw ParseException("接口数据结构异常", platform) }
+            .getOrElse {
+                diagnostics += "syndication 返回非 JSON 内容${if (looksLikeHtml(body)) "（疑似 Cloudflare 挑战页）" else ""}"
+                return null
+            }
 
         val media = mutableListOf<MediaItem>()
         val xHeaders = mapOf("Referer" to "https://x.com/")
@@ -122,62 +221,38 @@ class XParser : PlatformParser {
         // 阶段 85 修正：**混合推文（图+视频）里 syndication 常常只下发 photos[]，
         // 不下发 video_info.variants**。旧条件是 `media.isEmpty()`，于是图片一有值
         // 就跳过兜底，视频永远丢失。现在改为「缺哪一类就补哪一类」，并按 URL 去重合并。
-        var warning: String? = null
-        val hasVideo = media.any { it.kind == MediaKind.VIDEO }
         val hasImage = media.any { it.kind == MediaKind.IMAGE }
         // 推文声明了媒体实体，但某一类没拿到 → 值得再问一次镜像
-        val declaredMedia = root["entities"]?.jsonObject?.containsKey("media") == true ||
-            root["mediaDetails"] != null
-        val needFallback = media.isEmpty() || (declaredMedia && (!hasVideo || !hasImage))
-
-        if (needFallback) {
-            val fallback = fetchFxMedia(tweetId, ctx)
-            if (fallback.isNotEmpty()) {
-                val added = mergeMissingMedia(media, fallback)
-                if (added > 0) {
-                    warning = if (media.isEmpty()) {
-                        "该推文的媒体未随公开 syndication 接口下发（常见于敏感内容标记或较老的推文），" +
-                            "已改由第三方镜像 fxTwitter 获取"
-                    } else {
-                        "公开接口只下发了部分媒体（缺少${if (!hasVideo) "视频" else "图片"}），" +
-                            "已由第三方镜像 fxTwitter 补齐 $added 项"
-                    }
-                    ctx.log(id, "fxTwitter 兜底命中：新增 $added 项，合计 ${media.size} 项")
-                }
-            }
-        }
-
-        if (media.isEmpty()) {
-            // 空媒体分诊：敏感内容标记时公开接口会 200 返回但不下发媒体（实测 2026-10），
-            // entities.media 仍在（只剩 t.co 短链）；用日志+文案把"为什么没有媒体"说清楚
-            val sensitive = root["possibly_sensitive"]?.jsonPrimitive?.contentOrNull == "true"
-            val hasMediaEntity = root["entities"]?.jsonObject?.containsKey("media") == true
-            ctx.log(
-                id,
-                "tweet-result 无媒体：sensitive=$sensitive entityMedia=$hasMediaEntity " +
-                    "created=${root.str("created_at")} type=${root.str("__typename")}"
-            )
-            throw ParseException(
-                when {
-                    sensitive -> "该推文带有敏感内容标记，公开接口与备用镜像都没有拿到媒体，暂时无法下载"
-                    hasMediaEntity -> "推文媒体被公开接口隐藏（常见于敏感内容或较老的推文），备用镜像也没有拿到，暂时无法下载"
-                    else -> "该推文没有可下载的媒体（可能是纯文本或已删除）"
-                },
-                platform
-            )
-        }
+        val entityMedia = root["entities"]?.jsonObject?.get("media")?.jsonArray
+        val declaredCount = entityMedia?.size ?: 0
+        val photoList = root["photos"]?.jsonArray
+        val mediaDetails = root["mediaDetails"]?.jsonArray
+        val entityTypes = entityMedia?.mapNotNull { el ->
+            runCatching { el.jsonObject.str("type")?.lowercase() }.getOrNull()
+        }.orEmpty().toSet()
+        val expectedPhoto = !photoList.isNullOrEmpty() ||
+            entityTypes.contains("photo") ||
+            (declaredCount > 0 && entityTypes.isEmpty())
+        val expectedMotion = !mediaDetails.isNullOrEmpty() ||
+            entityTypes.any { it == "video" || it == "gif" || it == "animated_gif" } ||
+            (declaredCount > 0 && entityTypes.isEmpty())
+        val hasMotion = media.any { it.kind == MediaKind.VIDEO || it.container == "gif" }
+        val needsFallback = media.isEmpty() ||
+            (expectedPhoto && !hasImage) ||
+            (expectedMotion && !hasMotion)
 
         val user = root["user"]?.jsonObject
-        return ParserDsl.result(
-            platform = platform,
-            resolverId = id,
-            sourceUrl = url,
+        return PrimaryResult(
             media = media,
-            title = root.str("text")?.take(60),
-            author = user?.str("name") ?: user?.str("screen_name"),
-            cover = media.firstOrNull { it.kind == MediaKind.IMAGE }?.url,
-            source = ParseSource.OFFICIAL,
-            warning = warning
+            metadata = Metadata(
+                title = root.str("text"),
+                author = user?.str("name") ?: user?.str("screen_name")
+            ),
+            sensitive = root["possibly_sensitive"]?.jsonPrimitive?.contentOrNull == "true",
+            hasMediaEntity = root["entities"]?.jsonObject?.containsKey("media") == true,
+            needsFallback = needsFallback,
+            expectedPhoto = expectedPhoto,
+            expectedMotion = expectedMotion
         )
     }
 
@@ -210,27 +285,54 @@ class XParser : PlatformParser {
     private fun mediaKey(url: String): String =
         url.substringBefore('?').substringBefore('#').trimEnd('/').lowercase()
 
-    /**
-     * 兜底通道：第三方公开镜像 fxTwitter（`api.fxtwitter.com/i/status/<id>`，免登录）。
-     *
-     * 仅在 syndication 拿不到媒体时调用（敏感内容标记、较老推文等），返回
-     * `tweet.media.all[]` 里的 pbs 直链（photo → 原图，video/gif → mp4 变体按码率降序）。
-     * 镜像不可用/结构变化时静默返回空，由上层给出正常失败文案。
-     */
-    private fun fetchFxMedia(
+    private fun mirrorStillNeeded(primary: PrimaryResult?, media: List<MediaItem>): Boolean {
+        if (media.isEmpty()) return true
+        if (primary == null) return false
+        val hasImage = media.any { it.kind == MediaKind.IMAGE }
+        val hasMotion = media.any { it.kind == MediaKind.VIDEO || it.container == "gif" }
+        return (primary.expectedPhoto && !hasImage) ||
+            (primary.expectedMotion && !hasMotion)
+    }
+
+    private fun fetchFx(
         tweetId: String,
-        ctx: ParseContext
-    ): List<MediaItem> {
+        ctx: ParseContext,
+        diagnostics: MutableList<String>
+    ): MirrorResult? {
         val api = "https://api.fxtwitter.com/i/status/$tweetId"
         val headers = mapOf(
             "Accept" to "application/json",
             "User-Agent" to ctx.ua(desktop = false)
         )
-        val body = runCatching { ctx.http.get(api, headers) }.getOrNull()
-            ?.takeIf { it.code < 400 }?.body ?: return emptyList()
-        val tweet = runCatching { json.parseToJsonElement(body).jsonObject }
-            .getOrNull()?.get("tweet")?.jsonObject ?: return emptyList()
-        val all = tweet["media"]?.jsonObject?.get("all")?.jsonArray ?: return emptyList()
+        val resp = runCatching { ctx.http.getWithTimeout(api, headers, MIRROR_TIMEOUT_MS) }.getOrElse {
+            diagnostics += "fxTwitter 请求异常: ${it.message ?: it.javaClass.simpleName}"
+            return null
+        }
+        if (resp.code >= 400) {
+            diagnostics += "fxTwitter HTTP ${resp.code}${cloudflareNote(resp)}"
+            return null
+        }
+        val body = resp.body
+        if (body.isNullOrBlank()) {
+            diagnostics += "fxTwitter 返回空响应"
+            return null
+        }
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrElse {
+            diagnostics += "fxTwitter 返回非 JSON 内容${if (looksLikeHtml(body)) "（疑似 Cloudflare 挑战页）" else ""}"
+            return null
+        }
+        val tweet = root["tweet"]?.jsonObject ?: run {
+            diagnostics += "fxTwitter 响应缺少 tweet"
+            return null
+        }
+        val mediaObj = tweet["media"]?.jsonObject
+        val all = (mediaObj?.get("all")?.jsonArray?.takeIf { it.isNotEmpty() }
+            ?: mediaObj?.get("videos")?.jsonArray?.plus(mediaObj["photos"]?.jsonArray ?: JsonArray(emptyList())))
+            ?.takeIf { it.isNotEmpty() }
+            ?: run {
+                diagnostics += "fxTwitter 返回成功但未包含媒体"
+                return null
+            }
         val xHeaders = mapOf("Referer" to "https://x.com/")
 
         val out = mutableListOf<MediaItem>()
@@ -242,7 +344,7 @@ class XParser : PlatformParser {
                     val u = o.str("url") ?: return@forEachIndexed
                     out += MediaItem(
                         id = "x-fx-p-$i",
-                        url = if (u.contains("?name=")) u else "$u?name=orig",
+                        url = originalImageUrl(u),
                         kind = MediaKind.IMAGE,
                         quality = "原图 ${out.size + 1}",
                         rank = 80 - out.size,
@@ -250,7 +352,8 @@ class XParser : PlatformParser {
                         headers = xHeaders
                     )
                 }
-                type == "video" || type == "gif" || type == "animated_gif" -> {
+                type == "video" || type == "gif" || type == "animated_gif" ||
+                    (type.isEmpty() && o["variants"] != null) -> {
                     val isGifLike = type != "video"
                     // 阶段 86：GIF 不能只留 mp4。
                     // X 的动图有两种下发形态：① variants 同时给 .mp4（转码）与 .gif（原始）；
@@ -271,7 +374,8 @@ class XParser : PlatformParser {
                                 it.first.substringBefore('?').lowercase().endsWith(".mp4")
                             }.thenByDescending { it.second }
                         )
-                        .orEmpty()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: o.str("url")?.let { direct -> listOf(direct to (o.int("bitrate") ?: 0)) }.orEmpty()
 
                     candidates.forEachIndexed { vi, (u, bitrate) ->
                         val isGifFile = u.substringBefore('?').lowercase().endsWith(".gif")
@@ -298,7 +402,124 @@ class XParser : PlatformParser {
                 }
             }
         }
-        return out
+        if (out.isEmpty()) {
+            diagnostics += "fxTwitter 返回了媒体列表但无法识别下载地址"
+            return null
+        }
+        val author = tweet["author"]?.jsonObject
+        return MirrorResult(
+            name = "fxTwitter",
+            media = out,
+            metadata = Metadata(
+                title = tweet.str("text"),
+                author = author?.str("name") ?: author?.str("screen_name")
+            )
+        )
+    }
+
+    private fun fetchVx(
+        tweetId: String,
+        ctx: ParseContext,
+        diagnostics: MutableList<String>
+    ): MirrorResult? {
+        val api = "https://api.vxtwitter.com/i/status/$tweetId"
+        val headers = mapOf(
+            "Accept" to "application/json",
+            // vxTwitter 对 Android WebView UA 会返回 Cloudflare 403；普通客户端 UA 才是公开 API 的目标客户端
+            "User-Agent" to "okhttp/4.12.0"
+        )
+        val resp = runCatching { ctx.http.getWithTimeout(api, headers, MIRROR_TIMEOUT_MS) }.getOrElse {
+            diagnostics += "vxTwitter 请求异常: ${it.message ?: it.javaClass.simpleName}"
+            return null
+        }
+        if (resp.code >= 400) {
+            diagnostics += "vxTwitter HTTP ${resp.code}${cloudflareNote(resp)}"
+            return null
+        }
+        val body = resp.body
+        if (body.isNullOrBlank()) {
+            diagnostics += "vxTwitter 返回空响应"
+            return null
+        }
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrElse {
+            diagnostics += "vxTwitter 返回非 JSON 内容${if (looksLikeHtml(body)) "（疑似 Cloudflare 挑战页）" else ""}"
+            return null
+        }
+        val extended = root["media_extended"]?.jsonArray?.takeIf { it.isNotEmpty() }
+        val media = extended ?: run {
+            val urls = root["mediaURLs"]?.jsonArray
+            if (urls == null || urls.isEmpty()) {
+                diagnostics += "vxTwitter 返回成功但未包含媒体"
+                return null
+            }
+            urls.map { url ->
+                JsonObject(mapOf("url" to url, "type" to JsonPrimitive("image")))
+            }
+        }
+        val xHeaders = mapOf("Referer" to "https://x.com/")
+        val out = mutableListOf<MediaItem>()
+        media.forEachIndexed { i, el ->
+            val o = runCatching { el.jsonObject }.getOrNull()
+            val u = o?.str("url") ?: runCatching { el.jsonPrimitive.contentOrNull }.getOrNull()
+                ?: return@forEachIndexed
+            val type = (o?.str("type") ?: "").lowercase()
+            val base = u.substringBefore('?').lowercase()
+            val isGif = base.endsWith(".gif") || type == "gif"
+            val isVideo = type == "video" || base.endsWith(".mp4") || base.endsWith(".webm") || base.endsWith(".m3u8")
+            if (!isGif && !isVideo) {
+                out += MediaItem(
+                    id = "x-vx-p-$i",
+                    url = originalImageUrl(u),
+                    kind = MediaKind.IMAGE,
+                    quality = "原图 ${out.size + 1}",
+                    rank = 90 - i,
+                    container = "jpg",
+                    headers = xHeaders
+                )
+            } else {
+                val isGifFile = isGif
+                out += MediaItem(
+                    id = "x-vx-v-$i",
+                    url = u,
+                    kind = if (isGifFile) MediaKind.IMAGE else MediaKind.VIDEO,
+                    quality = if (isGifFile) "GIF 原图" else "视频 ${out.size + 1}",
+                    rank = 100 - i,
+                    container = if (isGifFile) "gif" else if (base.endsWith(".webm")) "webm" else "mp4",
+                    mimeType = if (isGifFile) "image/gif" else if (base.endsWith(".webm")) "video/webm" else "video/mp4",
+                    headers = xHeaders
+                )
+            }
+        }
+        if (out.isEmpty()) {
+            diagnostics += "vxTwitter 返回了媒体列表但无法识别下载地址"
+            return null
+        }
+        return MirrorResult(
+            name = "vxTwitter",
+            media = out,
+            metadata = Metadata(
+                title = root.str("text"),
+                author = root.str("user_name") ?: root.str("user_screen_name")
+            )
+        )
+    }
+
+    private fun looksLikeHtml(body: String): Boolean {
+        val head = body.take(300).trimStart().lowercase()
+        return head.startsWith("<!doctype html") || head.startsWith("<html") || head.startsWith("<?xml")
+    }
+
+    private fun originalImageUrl(url: String): String {
+        if (url.contains("?name=")) return url
+        return url + if (url.contains("?")) "&name=orig" else "?name=orig"
+    }
+
+    private fun cloudflareNote(resp: com.clipdown.parser.http.HttpResponse): String {
+        val contentType = resp.header("Content-Type").orEmpty().lowercase()
+        val body = resp.body.orEmpty().take(500).lowercase()
+        return if (contentType.contains("text/html") || body.contains("cloudflare") || body.contains("just a moment")) {
+            "（Cloudflare/HTML 挑战页）"
+        } else ""
     }
 
     /**
@@ -337,4 +558,9 @@ class XParser : PlatformParser {
 
     private fun JsonObject.str(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
     private fun JsonObject.int(key: String): Int? = this[key]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+
+    private companion object {
+        const val PRIMARY_TIMEOUT_MS = 3_500L
+        const val MIRROR_TIMEOUT_MS = 6_000L
+    }
 }

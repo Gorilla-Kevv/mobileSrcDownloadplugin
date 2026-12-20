@@ -23,6 +23,7 @@
     "*://*.facebook.com/*",
     "*://*.bilibili.com/*",
     "*://api.fxtwitter.com/*",
+    "*://api.vxtwitter.com/*",
     "*://api.cobalt.tools/*",
     "http://*/*",
     "https://*/*"
