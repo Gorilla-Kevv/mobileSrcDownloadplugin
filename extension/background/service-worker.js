@@ -1044,7 +1044,144 @@ function parseInstagramFromHtml(html, shortcode) {
   return null;
 }
 
-async function resolveInstagramPost(shortcode, inpageItems = [], tabId = null) {
+function parseInstagramEmbedHtml(html, shortcode) {
+  if (!html) return null;
+
+  // 1. 优先解析 embed 内嵌 gql_data / shortcode_media（支持完整图集与 Reel 视频）
+  const jsonCandidates = [];
+  for (const key of ["\"gql_data\":", "\"shortcode_media\":"]) {
+    let idx = html.indexOf(key);
+    while (idx !== -1) {
+      let start = idx + key.length;
+      while (start < html.length && /\s/.test(html[start])) start++;
+      if (html[start] === "{") {
+        const raw = extractBalancedJsonAt(html, start);
+        if (raw) jsonCandidates.push(raw);
+      }
+      idx = html.indexOf(key, idx + key.length);
+    }
+  }
+  const ctxRe = /"contextJSON"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+  let cm;
+  while ((cm = ctxRe.exec(html)) !== null) {
+    try {
+      const unescaped = JSON.parse(`"${cm[1]}"`);
+      if (unescaped.includes("shortcode_media") || unescaped.includes("gql_data")) {
+        jsonCandidates.push(unescaped);
+      }
+    } catch (_) {}
+  }
+
+  for (const raw of jsonCandidates) {
+    try {
+      const parsedObj = JSON.parse(raw);
+      const node = parsedObj?.gql_data?.shortcode_media
+        || parsedObj?.shortcode_media
+        || parsedObj?.xdt_shortcode_media
+        || ((parsedObj?.video_url || parsedObj?.edge_sidecar_to_children || parsedObj?.display_url) ? parsedObj : null);
+      if (node) {
+        const code = node.shortcode || node.code;
+        if (!shortcode || !code || code === shortcode) {
+          const parsed = parseInstagramMediaObj(node);
+          if (parsed?.items?.length) return parsed;
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 2. 兜底正则提取 video_url / EmbeddedMediaImage
+  const items = [];
+  const videoMatch = html.match(/"video_url"\s*:\s*"((?:[^"\\]|\\.)+)"/);
+  if (videoMatch) {
+    try {
+      const url = JSON.parse(`"${videoMatch[1]}"`);
+      if (/^https?:\/\//i.test(url)) {
+        items.push({ url, type: "video", label: "Reel 视频 (MP4)", ext: "mp4" });
+      }
+    } catch (_) {}
+  }
+  if (!items.length) {
+    const imgRe = /<img[^>]+class="[^"]*EmbeddedMediaImage[^"]*"[^>]+src=["']([^"']+)["']/gi;
+    let im;
+    while ((im = imgRe.exec(html)) !== null) {
+      const url = im[1].replace(/&amp;/g, "&");
+      if (/^https?:\/\//i.test(url)) {
+        items.push({ url, type: "image", label: items.length === 0 ? "无水印原图" : `无水印原图 ${items.length + 1}`, ext: "jpg" });
+      }
+    }
+  }
+  if (!items.length) return null;
+  const authorMatch = html.match(/"username"\s*:\s*"([^"]+)"/) || html.match(/instagram\.com\/([A-Za-z0-9_.]+)\//);
+  const author = authorMatch ? authorMatch[1] : "";
+  return {
+    author,
+    title: author ? `@${author}: Instagram 帖子` : "Instagram 帖子",
+    cover: items[0].url,
+    items
+  };
+}
+
+async function queryInstagramAnonGraphql(shortcode, html, setCookieCsrf = "") {
+  const lsdMatch = html.match(/"LSD",\[\],\{"token":"([^"]+)"/)
+    || html.match(/"lsd":"([^"]+)"/)
+    || html.match(/\["LSD",\[\],\{"token":"([^"]+)"\]/);
+  const lsd = lsdMatch?.[1];
+  if (!lsd) return null;
+  const csrfMatch = html.match(/"(?:csrf_token|csrftoken)":"([^"]+)"/);
+  const csrf = csrfMatch?.[1] || setCookieCsrf || "";
+  const variables = JSON.stringify({
+    shortcode,
+    fetch_tagged_user_count: null,
+    hoisted_comment_id: null,
+    hoisted_reply_id: null
+  });
+  const headers = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    "X-IG-App-ID": "936619743392459",
+    "X-FB-LSD": lsd,
+    "X-ASBD-ID": "129477",
+    "X-FB-Friendly-Name": "PolarisPostActionLoadPostQueryQuery",
+    "X-Requested-With": "XMLHttpRequest",
+    "Accept": "*/*"
+  };
+  if (csrf) {
+    headers["X-CSRFToken"] = csrf;
+    headers["X-CSRF-Token"] = csrf;
+  }
+
+  const docIds = ["8845758582119845", "10015901848480474", "7950326061742207"];
+  for (const docId of docIds) {
+    const body = `lsd=${encodeURIComponent(lsd)}&fb_api_caller_class=RelayModern&fb_api_req_friendly_name=PolarisPostActionLoadPostQueryQuery&variables=${encodeURIComponent(variables)}&doc_id=${docId}&server_timestamps=true`;
+    for (const endpoint of ["https://www.instagram.com/graphql/query", "https://www.instagram.com/api/graphql"]) {
+      try {
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          credentials: "omit",
+          headers,
+          body,
+          signal: AbortSignal.timeout(6000)
+        });
+        if (!resp.ok) continue;
+        const text = await resp.text();
+        const parsed = ClipDownInstagram.parseResponse(text, shortcode);
+        if (parsed?.items?.length) return parsed;
+        try {
+          const root = JSON.parse(text.replace(/^\s*for\s*\(;;\);\s*/, ""));
+          const node = root?.data?.xdt_shortcode_media
+            || root?.data?.shortcode_media
+            || root?.data?.xig_polaris_media?.if_not_gated_logged_out
+            || root?.data?.xig_polaris_media?.if_not_gated
+            || root?.items?.[0];
+          const fromObj = parseInstagramMediaObj(node);
+          if (fromObj?.items?.length) return fromObj;
+        } catch (_) {}
+      } catch (_) {}
+    }
+  }
+  return null;
+}
+
+async function resolveInstagramPost(shortcode, inpageItems = [], tabId = null, sourceUrl = "") {
   if (!shortcode) {
     return { items: Array.isArray(inpageItems) ? inpageItems : [] };
   }
@@ -1100,7 +1237,296 @@ async function resolveInstagramPost(shortcode, inpageItems = [], tabId = null) {
     console.warn("Instagram HTML fetch failed:", e?.message || e);
   }
 
+  // 4. 免登录匿名 HTML (data-sjs) + 匿名 GraphQL（不携带 Cookie）
+  const isReel = /\/reels?\//i.test(sourceUrl || "");
+  const pagePaths = isReel ? ["reel", "p"] : ["p", "reel"];
+  for (const path of pagePaths) {
+    try {
+      const resp = await fetch(`https://www.instagram.com/${path}/${shortcode}/`, {
+        credentials: "omit",
+        headers: { "Accept": "text/html,application/xhtml+xml" },
+        signal: AbortSignal.timeout(7000)
+      });
+      if (!resp.ok) continue;
+      const html = await resp.text();
+      const parsedHtml = parseInstagramFromHtml(html, shortcode);
+      if (parsedHtml?.items?.length && (!isReel || parsedHtml.items.some(it => it.type === "video"))) {
+        return parsedHtml;
+      }
+      const parsedGql = await queryInstagramAnonGraphql(shortcode, html);
+      if (parsedGql?.items?.length && (!isReel || parsedGql.items.some(it => it.type === "video"))) {
+        return parsedGql;
+      }
+    } catch (_) {}
+  }
+
+  // 5. 免登录公开 embed/captioned/（支持 gql_data 图集与 Reel 视频）
+  let embedFallback = null;
+  for (const path of pagePaths) {
+    try {
+      const resp = await fetch(`https://www.instagram.com/${path}/${shortcode}/embed/captioned/`, {
+        credentials: "omit",
+        headers: { "Accept": "text/html,application/xhtml+xml" },
+        signal: AbortSignal.timeout(6000)
+      });
+      if (!resp.ok) continue;
+      const html = await resp.text();
+      const parsed = parseInstagramEmbedHtml(html, shortcode);
+      if (parsed?.items?.length) {
+        if (parsed.items.some(it => it.type === "video")) return parsed;
+        if (!embedFallback && !isReel) embedFallback = parsed;
+      }
+    } catch (_) {}
+  }
+  if (embedFallback) return embedFallback;
+
+  // 6. 自建远端 Cobalt v10/v7 兜底（若用户已配置 custom_remote_api）
+  const remoteTarget = sourceUrl || `https://www.instagram.com/${isReel ? "reel" : "p"}/${shortcode}/`;
+  const remoteItems = await fetchCustomRemoteStreams(remoteTarget);
+  if (remoteItems.length > 0) {
+    return {
+      author: "Instagram",
+      title: `Instagram_${shortcode}`,
+      cover: remoteItems.find(x => x.type === "image")?.url || remoteItems[0]?.url || "",
+      items: remoteItems
+    };
+  }
+
   return { items: Array.isArray(inpageItems) ? inpageItems : [] };
+}
+
+// ── 小红书免登录 HTML 回退（/explore -> /discovery/item 保留 rawQuery xsec_token）─
+function buildXhsDiscoveryUrl(url) {
+  const noteId = extractXhsNoteId(url);
+  if (!noteId || /\/discovery\/item\//i.test(String(url))) return null;
+  try {
+    const u = new URL(url);
+    const rawQuery = u.search || "";
+    return `https://www.xiaohongshu.com/discovery/item/${noteId}${rawQuery}`;
+  } catch (_) {
+    return `https://www.xiaohongshu.com/discovery/item/${noteId}`;
+  }
+}
+
+function parseXhsInitialStateHtml(html, noteId) {
+  if (!html) return null;
+  const marker = html.indexOf("__INITIAL_STATE__");
+  if (marker === -1) return null;
+  const eq = html.indexOf("=", marker);
+  if (eq === -1) return null;
+  let start = html.indexOf("{", eq);
+  if (start === -1) return null;
+  const rawState = extractBalancedJsonAt(html, start);
+  if (!rawState) return null;
+
+  const normalized = rawState.replace(/:\s*undefined\b/g, ":null");
+  let state;
+  try {
+    state = JSON.parse(normalized);
+  } catch (_) {
+    return null;
+  }
+
+  let note = state?.noteData?.data?.noteData;
+  if (!note && state?.note?.noteId) note = state.note;
+  if (!note && state?.note?.noteDetailMap) {
+    const map = state.note.noteDetailMap;
+    note = (noteId && map[noteId]?.note) || Object.values(map)[0]?.note;
+  }
+  if (!note && state?.noteDetailMap) {
+    const map = state.noteDetailMap;
+    note = (noteId && map[noteId]?.note) || Object.values(map)[0]?.note;
+  }
+  if (!note) return null;
+
+  const items = [];
+  const originKey = note?.video?.consumer?.originVideoKey;
+  if (originKey) {
+    items.push({
+      url: `https://sns-video-bd.xhscdn.com/${String(originKey).replace(/^\/+/, "")}`,
+      type: "video",
+      label: "无水印原画视频 (MP4)",
+      ext: "mp4"
+    });
+  } else {
+    const stream = note?.video?.media?.stream || {};
+    for (const codec of ["h264", "h265", "av1", "hevc"]) {
+      const arr = stream[codec];
+      if (Array.isArray(arr) && arr[0]) {
+        const vUrl = arr[0].backupUrls?.[0] || arr[0].masterUrl;
+        if (vUrl && /^https?:\/\//i.test(vUrl)) {
+          items.push({ url: vUrl, type: "video", label: `视频 (${codec.toUpperCase()} MP4)`, ext: "mp4" });
+          break;
+        }
+      }
+    }
+  }
+
+  const imageList = Array.isArray(note.imageList) ? note.imageList : [];
+  if (!(note.type === "video" && items.length > 0 && imageList.length <= 1)) {
+    imageList.forEach((img, idx) => {
+      const fileId = String(img?.fileId || "").trim().replace(/^\/+/, "");
+      let imgUrl = "";
+      if (fileId) {
+        imgUrl = `https://ci.xiaohongshu.com/${fileId}?imageView2/format/jpeg`;
+      } else {
+        imgUrl = img?.urlDefault || img?.url || img?.urlPre || "";
+      }
+      if (imgUrl && /^https?:\/\//i.test(imgUrl)) {
+        items.push({
+          url: imgUrl.replace(/^http:\/\//i, "https://"),
+          type: "image",
+          label: imageList.length === 1 ? "无水印原图" : `无水印原图 ${idx + 1}`,
+          ext: "jpg"
+        });
+      }
+    });
+  }
+
+  if (!items.length) return null;
+  return {
+    platform: "xiaohongshu",
+    platformName: "小红书",
+    title: note.title || note.displayTitle || note.desc?.slice(0, 60) || "小红书笔记",
+    author: note.user?.nickName || note.user?.nickname || "小红书博主",
+    cover: items.find(x => x.type === "image")?.url || items[0].url,
+    items
+  };
+}
+
+async function resolveXhsPostAnonymous(url) {
+  const noteId = extractXhsNoteId(url);
+  const discoveryUrl = buildXhsDiscoveryUrl(url);
+  const candidates = [discoveryUrl, url].filter(Boolean);
+  for (const target of candidates) {
+    try {
+      const resp = await fetch(target, {
+        credentials: "omit",
+        headers: { "Accept": "text/html,application/xhtml+xml" },
+        signal: AbortSignal.timeout(7000)
+      });
+      if (!resp.ok) continue;
+      if (resp.url && (/\/login/i.test(resp.url) || /\/404\//i.test(resp.url))) continue;
+      const html = await resp.text();
+      if (/你访问的页面不见了|你的生活兴趣社区/.test(html.slice(0, 8000))) continue;
+      const parsed = parseXhsInitialStateHtml(html, noteId);
+      if (parsed?.items?.length) return parsed;
+    } catch (_) {}
+  }
+  return null;
+}
+
+// ── 抖音免登录解析（iesdouyin.com/share/{video|note}/{id}/ -> _ROUTER_DATA） ──
+function extractDouyinAwemeId(url) {
+  if (!url) return null;
+  const s = String(url);
+  const m = s.match(/\/(?:video|note|slides)\/(\d{6,25})/) || s.match(/[?&]modal_id=(\d{6,25})/);
+  return m ? m[1] : null;
+}
+
+function findDouyinAwemeItem(node) {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findDouyinAwemeItem(child);
+      if (found) return found;
+    }
+    return null;
+  }
+  const infoList = node.videoInfoRes?.item_list;
+  if (Array.isArray(infoList) && infoList[0]) return infoList[0];
+  if (Array.isArray(node.item_list) && node.item_list[0] && (node.item_list[0].video || node.item_list[0].images)) {
+    return node.item_list[0];
+  }
+  if (node.loaderData) {
+    const found = findDouyinAwemeItem(node.loaderData);
+    if (found) return found;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "loaderData") continue;
+    const found = findDouyinAwemeItem(v);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function resolveDouyinPost(targetUrl) {
+  let awemeId = extractDouyinAwemeId(targetUrl);
+  if (!awemeId) {
+    try {
+      const exp = await fetch(targetUrl, {
+        credentials: "omit",
+        redirect: "follow",
+        signal: AbortSignal.timeout(6000)
+      });
+      awemeId = extractDouyinAwemeId(exp.url);
+    } catch (_) {}
+  }
+  if (!awemeId) return null;
+
+  const preferNote = /\/(?:note|slides)\//i.test(String(targetUrl));
+  const routes = preferNote ? ["note", "video"] : ["video", "note"];
+  for (const route of routes) {
+    try {
+      const resp = await fetch(`https://www.iesdouyin.com/share/${route}/${awemeId}/`, {
+        credentials: "omit",
+        headers: { "Accept": "text/html,application/xhtml+xml" },
+        signal: AbortSignal.timeout(7000)
+      });
+      if (!resp.ok) continue;
+      const html = await resp.text();
+      const idx = html.indexOf("_ROUTER_DATA");
+      if (idx === -1) continue;
+      const jsonStart = html.indexOf("{", idx);
+      if (jsonStart === -1) continue;
+      const raw = extractBalancedJsonAt(html, jsonStart);
+      if (!raw) continue;
+      const root = JSON.parse(raw);
+      const item = findDouyinAwemeItem(root);
+      if (!item) continue;
+
+      const items = [];
+      const images = Array.isArray(item.images) ? item.images : [];
+      if (images.length > 0) {
+        images.forEach((img, i) => {
+          const u = img?.url_list?.find(x => /^https?:\/\//i.test(x));
+          if (u) items.push({ url: u, type: "image", label: `无水印原图 ${i + 1}`, ext: "jpg" });
+          const live = img?.video?.play_addr?.url_list?.find(x => /^https?:\/\//i.test(x));
+          if (live) items.push({ url: live.replace(/playwm/g, "play"), type: "video", label: `实况动图 ${i + 1} (MP4)`, ext: "mp4" });
+        });
+      } else {
+        const bitRates = Array.isArray(item.video?.bit_rate) ? [...item.video.bit_rate] : [];
+        bitRates.sort((a, b) => Number(b.bit_rate || 0) - Number(a.bit_rate || 0));
+        const seen = new Set();
+        for (const br of bitRates) {
+          const u = br?.play_addr?.url_list?.find(x => /^https?:\/\//i.test(x));
+          if (!u) continue;
+          const clean = u.replace(/\/playwm\//g, "/play/").replace(/playwm/g, "play");
+          if (!seen.has(clean)) {
+            seen.add(clean);
+            items.push({ url: clean, type: "video", label: items.length === 0 ? "无水印原画 (MP4)" : `备选 ${items.length + 1} (MP4)`, ext: "mp4" });
+          }
+        }
+        const fallback = item.video?.play_addr?.url_list?.find(x => /^https?:\/\//i.test(x));
+        if (fallback) {
+          const clean = fallback.replace(/\/playwm\//g, "/play/").replace(/playwm/g, "play");
+          if (!seen.has(clean)) items.push({ url: clean, type: "video", label: items.length === 0 ? "无水印 (MP4)" : "备选 (MP4)", ext: "mp4" });
+        }
+      }
+
+      if (items.length > 0) {
+        return {
+          platform: "douyin",
+          platformName: "抖音",
+          title: item.desc || `Douyin_${awemeId}`,
+          author: item.author?.nickname || "抖音作者",
+          cover: item.video?.cover?.url_list?.[0] || items.find(x => x.type === "image")?.url || null,
+          items
+        };
+      }
+    } catch (_) {}
+  }
+  return null;
 }
 
 // ── 小红书 & X 捕获响应辅助解析 ──────────────────────────────────────────────
@@ -1540,7 +1966,7 @@ async function resolveMediaForPlatform(targetUrl, inpageData, senderTabId = null
     const match = safeUrl.match(/\/(p|reel|reels|tv)\/([a-zA-Z0-9_-]+)/);
     const shortcode = match ? match[2] : (inpageData?.id || inpageData?.shortcode || null);
     if (shortcode) {
-      const igRes = await resolveInstagramPost(shortcode, inpageData?.items || [], senderTabId);
+      const igRes = await resolveInstagramPost(shortcode, inpageData?.items || [], senderTabId, safeUrl);
       if (igRes?.items?.length > 0) {
         return {
           platform: "instagram",
@@ -1554,14 +1980,22 @@ async function resolveMediaForPlatform(targetUrl, inpageData, senderTabId = null
     }
   }
 
-  // 4. 小红书（优先使用 MAIN hook 捕获的 /api/sns/web/v1/feed 响应）
-  if (urlLower.includes("xiaohongshu.com")) {
+  // 4. 小红书（优先使用 MAIN hook 捕获的 /api/sns/web/v1/feed 响应，其次免登录 discovery/item 回退）
+  if (urlLower.includes("xiaohongshu.com") || urlLower.includes("xhslink.")) {
     const noteId = extractXhsNoteId(safeUrl);
     const xhsResponses = await getTabResponses(tabXhsFeedResponses, "xhs", senderTabId);
     for (let i = xhsResponses.length - 1; i >= 0; i--) {
       const parsed = parseXhsFeedResponse(xhsResponses[i].body, noteId);
       if (parsed?.items?.length) return parsed;
     }
+    const anonXhs = await resolveXhsPostAnonymous(safeUrl);
+    if (anonXhs?.items?.length) return anonXhs;
+  }
+
+  // 5. 抖音（免登录 iesdouyin.com/share/{video|note}/{id}/ -> _ROUTER_DATA）
+  if (urlLower.includes("douyin.com") || urlLower.includes("iesdouyin.com")) {
+    const dyRes = await resolveDouyinPost(safeUrl);
+    if (dyRes?.items?.length) return dyRes;
   }
 
   // 5. 通用 / 页面采集数据兜底（严格数组防空）

@@ -528,5 +528,43 @@ class XiaohongshuParserTest {
         assertTrue("文案应提示 xsec_token: ${err.message}", err.message!!.contains("xsec_token"))
     }
 
+    @Test
+    fun `免登录 explore 被跳登录页时自动切 discovery 并完整保留 raw xsec_token`() {
+        val loginHtml = "<html><head><title>小红书 - 你的生活兴趣社区</title></head><body>login</body></html>"
+        val discoveryHtml = """
+            <html><head><title>XHS</title></head><body><script>
+            window.__INITIAL_STATE__={"note":{"noteId":"6ac3c5c4000000001500ef99","type":"normal",
+            "user":{"nickName":"免登录博主"},
+            "title":"免登录测试笔记",
+            "imageList":[{"fileId":"notes_pre_post/no_login_img","urlDefault":"http://sns-webpic.xhscdn.com/old!h5_1080jpg"}]}}
+            </script></body></html>
+        """.trimIndent()
+
+        val requestedUrls = mutableListOf<String>()
+        val http = FakeHttp(inspect = { u, _ -> requestedUrls.add(u) }) { url ->
+            when {
+                url == "https://www.xiaohongshu.com/" ->
+                    HttpResponse(200, "home", headersOf("Set-Cookie", "acw_tc=seed;path=/"), "")
+                url.contains("/explore/6ac3c5c4000000001500ef99") ->
+                    HttpResponse(200, loginHtml, headersOf(), "https://www.xiaohongshu.com/login")
+                url.contains("/discovery/item/6ac3c5c4000000001500ef99?xsec_token=abc%2B1") ->
+                    ok(discoveryHtml)
+                else -> notFound()
+            }
+        }
+
+        val result = parser.parse(
+            "https://www.xiaohongshu.com/explore/6ac3c5c4000000001500ef99?xsec_token=abc%2B1",
+            testContext(http)
+        )
+        assertEquals("免登录测试笔记", result.title)
+        assertEquals("免登录博主", result.author)
+        assertTrue(
+            "应保留原始 %2B 编码的 xsec_token 切换至 discovery/item: $requestedUrls",
+            requestedUrls.any { it.contains("/discovery/item/6ac3c5c4000000001500ef99?xsec_token=abc%2B1") }
+        )
+        assertEquals("https://ci.xiaohongshu.com/notes_pre_post/no_login_img?imageView2/format/jpeg", result.media.first().url)
+    }
+
 }
 

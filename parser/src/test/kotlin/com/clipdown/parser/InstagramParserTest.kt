@@ -400,4 +400,70 @@ class InstagramParserTest {
         IgRiskGuard.reset()
         assertEquals(0, IgRiskGuard.remainingMinutes)
     }
+
+    @Test
+    fun `免登录直连公开页 HTML data-sjs 直接提取 Reel 视频无需 Cookie 或 WebView`() {
+        val publicHtml = """
+            <html><head><title>Public Reel</title></head><body>
+            <script type="application/json" data-sjs>{"xdt_api__v1__media__shortcode__web_info":{"items":[{
+                "code":"PubReel1234",
+                "video_versions":[{"width":1080,"height":1920,"url":"https:\/\/scontent.cdninstagram.com\/v\/public_reel.mp4"}]
+            }]}}</script>
+            </body></html>
+        """.trimIndent()
+        val http = FakeHttp { url ->
+            if (url == "https://www.instagram.com/reel/PubReel1234/") ok(publicHtml) else notFound()
+        }
+
+        val result = parser.parse("https://www.instagram.com/reel/PubReel1234/", testContext(http))
+        assertEquals("ig-local-v1-public-html", result.resolverId)
+        val videos = result.media.filter { it.kind.name == "VIDEO" }
+        assertEquals(1, videos.size)
+        assertTrue(videos[0].url.contains("public_reel.mp4"))
+    }
+
+    @Test
+    fun `免登录匿名 GraphQL 提取 LSD 并获取公开帖视频`() {
+        val htmlWithLsd = """<html><head></head><body><script>["LSD",[],{"token":"GUEST_LSD_TOKEN"}]</script></body></html>"""
+        val gqlJson = """{"data":{"xdt_shortcode_media":{"code":"PubGql1234","video_versions":[{"width":720,"height":1280,"url":"https:\/\/cdn.example.com\/anon_gql.mp4"}]}}}"""
+        val http = object : com.clipdown.parser.http.HttpFacade {
+            override fun get(url: String, headers: Map<String, String>, followRedirects: Boolean): com.clipdown.parser.http.HttpResponse =
+                if (url.contains("/p/PubGql1234/")) ok(htmlWithLsd, okhttp3.Headers.headersOf("Set-Cookie", "csrftoken=guest_csrf; path=/")) else notFound()
+            override fun post(url: String, jsonBody: String, headers: Map<String, String>) = notFound()
+            override fun postForm(url: String, formBody: String, headers: Map<String, String>): com.clipdown.parser.http.HttpResponse {
+                assertTrue("匿名 GraphQL 应携带 LSD", formBody.contains("GUEST_LSD_TOKEN"))
+                return if (url.contains("/graphql/query")) ok(gqlJson) else notFound()
+            }
+            override fun head(url: String, headers: Map<String, String>) = notFound()
+        }
+
+        val result = parser.parse("https://www.instagram.com/p/PubGql1234/", testContext(http))
+        assertEquals("ig-local-v1-public-gql", result.resolverId)
+        assertTrue(result.media.any { it.url.contains("anon_gql.mp4") })
+    }
+
+    @Test
+    fun `免登录 embed captioned 解析内嵌 gql_data 图集`() {
+        val embedHtml = """
+            <html><body><script>
+            window.__additionalDataLoaded('extra', {"gql_data":{"shortcode_media":{
+              "shortcode":"EmbCar1234",
+              "owner":{"username":"carousel_author"},
+              "edge_sidecar_to_children":{"edges":[
+                {"node":{"display_url":"https:\/\/cdn.example.com\/slide1.jpg"}},
+                {"node":{"is_video":true,"video_url":"https:\/\/cdn.example.com\/slide2.mp4"}}
+              ]}
+            }}});
+            </script></body></html>
+        """.trimIndent()
+        val http = FakeHttp { url ->
+            if (url == "https://www.instagram.com/p/EmbCar1234/embed/captioned/") ok(embedHtml) else notFound()
+        }
+
+        val result = parser.parse("https://www.instagram.com/p/EmbCar1234/", testContext(http))
+        assertEquals("ig-local-v1-embed-gql", result.resolverId)
+        assertEquals("carousel_author", result.author)
+        assertTrue(result.media.any { it.url.contains("slide1.jpg") })
+        assertTrue(result.media.any { it.url.contains("slide2.mp4") })
+    }
 }

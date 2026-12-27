@@ -40,7 +40,7 @@ class XiaohongshuParser : PlatformParser {
         )
         // 媒体直链与解析请求使用同一套会话头：部分原图/视频需要 Referer + 登录 Cookie 才放行。
         // 这里在 warmUp 之后取，确保 acw_tc 等 WAF 种子也一并带给 CDN。
-        val mediaHeaders = buildMap {
+        val baseMediaHeaders = buildMap {
             put("Referer", "https://www.xiaohongshu.com/")
             headers["Cookie"]?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
             headers["User-Agent"]?.takeIf { it.isNotBlank() }?.let { put("User-Agent", it) }
@@ -55,18 +55,78 @@ class XiaohongshuParser : PlatformParser {
         var via = "okhttp"
         var respCode = direct?.code ?: 0
         var respBody: String? = direct?.body
-        val directHasNote = respBody?.let {
-            it.contains("\"imageList\"") || it.contains("\"noteDetailMap\"") ||
-                (it.contains("\"noteData\"") && it.contains("\"noteId\""))
-        } == true
+        var respFinalUrl: String? = direct?.finalUrl
+        var mediaHeaders = baseMediaHeaders
 
-        // 直连结果不可用（被 WAF 拦 / 空页 / 无笔记数据）时才走 WebView
-        if (respBody.isNullOrBlank() || !directHasNote) {
+        fun isValidNoteResponse(code: Int, finalUrl: String?, body: String?): Boolean {
+            if (code >= 400 || body.isNullOrBlank()) return false
+            val fUrl = finalUrl.orEmpty()
+            if (fUrl.contains("/login", true) || fUrl.contains("website-login", true)) return false
+            if (fUrl.contains("/404/", true) || fUrl.contains("xhs_sec_server", true)) return false
+            val pageTitle = HtmlUtil.meta(body, "og:title") ?: HtmlUtil.title(body)
+            if (pageTitle != null && pageTitle.contains("你的生活兴趣社区")) return false
+            if (pageTitle != null && pageTitle.contains("你访问的页面不见了")) return false
+            if (body.contains("\"notFoundPage\"") || body.contains("\"code\":300031") || body.contains("error_code=300031")) return false
+            return body.contains("\"imageList\"") || body.contains("\"noteDetailMap\"") ||
+                (body.contains("\"noteData\"") && body.contains("\"noteId\""))
+        }
+
+        val directHasNote = isValidNoteResponse(respCode, respFinalUrl, respBody)
+
+        // 免登录增强通道：/explore/ 被跳转登录或缺少 SSR 数据时，自动改用 /discovery/item/（保留原始 xsec_token）
+        // 并按 iOS Safari / 微信内置浏览器 UA 匿名试探（不携带过期登录 Cookie）
+        if (!directHasNote) {
+            val discoveryUrl = buildDiscoveryFallbackUrl(url)
+            val fallbackAttempts = buildList {
+                if (discoveryUrl != null && discoveryUrl != url) {
+                    add(discoveryUrl to (headers["User-Agent"] ?: ctx.ua(desktop = false)))
+                    add(discoveryUrl to IOS_SAFARI_UA)
+                    add(discoveryUrl to WECHAT_IOS_UA)
+                }
+                add(url to WECHAT_IOS_UA)
+            }.distinct()
+
+            val anonSeedCookie = headers["Cookie"]
+                ?.split(';')
+                ?.map { it.trim() }
+                ?.filter { it.startsWith("acw_tc=") || it.startsWith("webBuild=") }
+                ?.joinToString("; ")
+                ?.takeIf { it.isNotBlank() }
+
+            for ((attemptUrl, attemptUa) in fallbackAttempts) {
+                val attemptHeaders = buildMap {
+                    put("User-Agent", attemptUa)
+                    put("Referer", "https://www.xiaohongshu.com/")
+                    put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    put("Accept-Language", "zh-CN,zh;q=0.9")
+                    if (!anonSeedCookie.isNullOrBlank()) put("Cookie", anonSeedCookie)
+                }
+                val r = runCatching { ctx.http.get(attemptUrl, attemptHeaders) }.getOrNull() ?: continue
+                ctx.log(id, "免登录回退 url=${attemptUrl.take(80)} ua=${attemptUa.take(24)} code=${r.code} len=${r.body?.length}")
+                if (isValidNoteResponse(r.code, r.finalUrl, r.body)) {
+                    via = if (attemptUrl == discoveryUrl) "okhttp-discovery" else "okhttp-wechat"
+                    respCode = r.code
+                    respBody = r.body
+                    respFinalUrl = r.finalUrl
+                    mediaHeaders = buildMap {
+                        put("Referer", "https://www.xiaohongshu.com/")
+                        put("User-Agent", attemptUa)
+                        if (!anonSeedCookie.isNullOrBlank()) put("Cookie", anonSeedCookie)
+                    }
+                    break
+                }
+            }
+        }
+
+        val resolvedHasNote = isValidNoteResponse(respCode, respFinalUrl, respBody)
+        // 直连与免登录回退均不可用（如阿里云 WAF 指纹挑战）时才走 WebView
+        if (!resolvedHasNote && (respBody.isNullOrBlank() || !(respBody.contains("\"imageList\"") || respBody.contains("\"noteDetailMap\"") || (respBody.contains("\"noteData\"") && respBody.contains("\"noteId\""))))) {
             val rendered = runCatching { ctx.webFetcher?.invoke(url) }.getOrNull()
             if (!rendered.isNullOrBlank()) {
                 via = "webview"
                 respCode = 200
                 respBody = rendered
+                respFinalUrl = url
             }
         }
 
@@ -79,19 +139,19 @@ class XiaohongshuParser : PlatformParser {
 
         val html = respBody
             ?: throw ParseException("页面内容为空（可能触发了风控）", platform)
-        if (via == "okhttp") {
-            val finalUrl = direct?.finalUrl.orEmpty()
+        if (via.startsWith("okhttp")) {
+            val finalUrl = respFinalUrl.orEmpty()
             if (finalUrl.contains("/404/", true) || finalUrl.contains("xhs_sec_server", true)) {
-                throw ParseException(missingNoteMessage(), platform, retryable = false)
+                throw ParseException(missingNoteMessage(url), platform, retryable = false)
             }
             if (finalUrl.contains("/login", true) || finalUrl.contains("website-login", true)) {
-                throw ParseException(loginMessage(), platform, retryable = false)
+                throw ParseException(loginMessage(url), platform, retryable = false)
             }
         }
         if (html.contains("\"notFoundPage\"") || html.contains("\"code\":300031") || html.contains("error_code=300031")) {
-            throw ParseException(missingNoteMessage(), platform, retryable = false)
+            throw ParseException(missingNoteMessage(url), platform, retryable = false)
         }
-        if (respCode == 404) throw ParseException(missingNoteMessage(), platform, retryable = false)
+        if (respCode == 404) throw ParseException(missingNoteMessage(url), platform, retryable = false)
         if (respCode >= 400) throw ParseException("页面返回 $respCode", platform)
 
         // 失效 / 登录墙守卫：小红书对"已删除、缺 xsec_token、失效"的笔记不返回 4xx，
@@ -100,10 +160,10 @@ class XiaohongshuParser : PlatformParser {
         // 这两类页面的 SSR 里塞的是推荐流，没有这道校验会把推荐流封面图当成图集返回。
         val pageTitle = HtmlUtil.meta(html, "og:title") ?: HtmlUtil.title(html)
         if (pageTitle != null && pageTitle.contains("你访问的页面不见了")) {
-            throw ParseException(missingNoteMessage(), platform, retryable = false)
+            throw ParseException(missingNoteMessage(url), platform, retryable = false)
         }
         if (pageTitle != null && pageTitle.contains("你的生活兴趣社区")) {
-            throw ParseException(loginMessage(), platform, retryable = false)
+            throw ParseException(loginMessage(url), platform, retryable = false)
         }
 
         val state = HtmlUtil.inlineJson(html, "__INITIAL_STATE__")
@@ -637,13 +697,41 @@ class XiaohongshuParser : PlatformParser {
         return null
     }
 
-    private fun missingNoteMessage(): String =
-        "笔记不存在或已失效（小红书返回了失效页/安全校验页）；" +
-            "请在小红书 App 重新复制分享链接（需带 xsec_token），或补充 Cookie 后重试"
+    private fun missingNoteMessage(url: String = ""): String {
+        val noTokenTip = if (url.isNotBlank() && !url.contains("xsec_token=", ignoreCase = true)) {
+            "（当前链接缺少 xsec_token 参数）"
+        } else ""
+        return "笔记不存在或已失效$noTokenTip（小红书返回了失效页/安全校验页）；" +
+            "请在小红书 App 重新复制分享链接（xhslink.com，含 xsec_token），或补充 Cookie 后重试"
+    }
 
-    private fun loginMessage(): String =
-        "小红书要求登录态，或该链接已失效（页面被跳到了首页/登录页）。" +
-            "请在「设置」中补充小红书 Cookie 后重试，或重新复制带 xsec_token 的分享链接"
+    private fun loginMessage(url: String = ""): String {
+        val noTokenTip = if (url.isNotBlank() && !url.contains("xsec_token=", ignoreCase = true)) {
+            "当前链接缺少 xsec_token 参数，免登录访问容易被跳至登录页。"
+        } else ""
+        return "小红书要求登录态，或该链接已失效（页面被跳到了首页/登录页）。$noTokenTip" +
+            "请在小红书 App 重新复制带 xsec_token 的分享链接，或在「设置」中补充小红书 Cookie 后重试"
+    }
+
+    /** 将桌面 `/explore/{noteId}` 或 `/user/profile/.../{noteId}` 改写为移动端 `/discovery/item/{noteId}` 并保留 rawQuery（含 xsec_token） */
+    internal fun buildDiscoveryFallbackUrl(url: String): String? {
+        val noteId = noteIdFromUrl(url) ?: return null
+        if (url.contains("/discovery/item/", ignoreCase = true)) return null
+        val uri = runCatching { java.net.URI(url) }.getOrNull()
+        val rawQuery = uri?.rawQuery?.takeIf { it.isNotBlank() }
+        return if (rawQuery != null) {
+            "https://www.xiaohongshu.com/discovery/item/$noteId?$rawQuery"
+        } else {
+            "https://www.xiaohongshu.com/discovery/item/$noteId"
+        }
+    }
+
+    companion object {
+        private const val IOS_SAFARI_UA =
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+        private const val WECHAT_IOS_UA =
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x1800323c) NetType/WIFI Language/zh_CN"
+    }
 
     /**
      * 将 JSON 数组字符串（形如 `[{...}, {...}]`）切分成内部每个顶层 JSON 对象的字符串列表。

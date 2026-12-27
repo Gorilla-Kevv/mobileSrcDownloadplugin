@@ -73,16 +73,26 @@ class InstagramParser : PlatformParser {
             }
             ctx.log(id, "登录态解析失败：${r.exceptionOrNull()?.message}")
         }
-        // 2) 免登录 embed
+
+        // 1.5) 免登录直连公开页 HTML（data-sjs / xdt_api）+ 匿名网页 GraphQL（无需 sessionid）
+        val publicRes = runCatching { parsePublicDirectAndGraphQl(code, url, isReel, ctx) }.getOrNull()
+        if (publicRes != null && !publicRes.isEmpty && (!isReel || publicRes.media.any { it.kind == MediaKind.VIDEO })) {
+            return publicRes
+        }
+
+        // 2) 免登录 embed（同时兼容 /p/ 与 /reel/ embed 路由及内嵌 gql_data）
         var embedFallback = ParserDsl.result(platform, id, url, emptyList())
-        val embedUrl = "https://www.instagram.com/p/$code/embed/captioned/"
-        val embedHtml = runCatching { ctx.http.get(embedUrl, headers).body }.getOrNull()
-        if (!embedHtml.isNullOrBlank()) {
-            val parsed = parseEmbed(embedHtml, url, code, ctx)
-            if (parsed.media.any { it.kind == MediaKind.VIDEO }) return parsed
-            if (!parsed.isEmpty && !isReel) {
-                // embed 只有图片时，先别急着返回——WebView 渲染页可能拿到视频（见 2.5）
-                embedFallback = parsed
+        val embedPaths = if (isReel) listOf("p", "reel") else listOf("p")
+        for (ep in embedPaths) {
+            val embedUrl = "https://www.instagram.com/$ep/$code/embed/captioned/"
+            val embedHtml = runCatching { ctx.http.get(embedUrl, headers).body }.getOrNull()
+            if (!embedHtml.isNullOrBlank()) {
+                val parsed = parseEmbed(embedHtml, url, code, ctx)
+                if (parsed.media.any { it.kind == MediaKind.VIDEO }) return parsed
+                if (!parsed.isEmpty && !isReel && embedFallback.isEmpty) {
+                    // embed 只有图片时，先别急着返回——WebView 渲染页可能拿到视频（见 2.5）
+                    embedFallback = parsed
+                }
             }
         }
 
@@ -230,44 +240,122 @@ class InstagramParser : PlatformParser {
             ?: runCatching { ctx.http.get("https://www.instagram.com/p/$code/", pageHeaders) }.getOrNull()
             ?: throw ParseException("无法获取帖子页面", platform)
         val html = page.body ?: throw ParseException("帖子页面返回为空", platform)
-        val lsd = Regex(""""LSD",\[\],\{"token":"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
-            ?: Regex(""""lsd":"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
-            ?: Regex("""\["LSD",\[\],\{"token":"([^"]+)"\]""").find(html)?.groupValues?.getOrNull(1)
+        val lsd = extractLsdToken(html)
         if (lsd.isNullOrBlank()) {
             ctx.log(id, "LSD 提取失败：code=${page.code} len=${html.length}")
             throw ParseException("页面缺少 LSD 令牌", platform)
         }
 
-        // 提取并自动补齐 CSRF 令牌（兼容用户仅复制 sessionid 的情况；遍历全部 Set-Cookie 头）
+        val csrf = extractCsrfToken(html, page, cookie)
+        val effectiveCookie = if (cookie.contains("csrftoken=")) cookie
+        else if (csrf.isNotBlank()) "$cookie; csrftoken=$csrf"
+        else cookie
+
+        return queryGraphQl(code, path, lsd, csrf, effectiveCookie, "$id-private", ctx)
+    }
+
+    /**
+     * 免登录公开通道：直接 HTTP 请求公开帖子/Reel 页，
+     * 1. 立即用 extractFromPageHtml 解析页面内嵌 data-sjs / xdt_api 数据（无需 WebView）；
+     * 2. 若页面只有 LSD 令牌而无直出视频，则用访客 csrftoken + LSD 发起匿名 GraphQL 查询。
+     */
+    private fun parsePublicDirectAndGraphQl(
+        code: String,
+        sourceUrl: String,
+        isReel: Boolean,
+        ctx: ParseContext
+    ): ParseResult? {
+        val paths = if (isReel) listOf("reel", "p") else listOf("p", "reel")
+        val anonHeaders = mapOf(
+            "User-Agent" to ctx.ua(desktop = true),
+            "Accept-Language" to "en-US,en;q=0.9",
+            "Referer" to "https://www.instagram.com/",
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Sec-Fetch-Site" to "none",
+            "Sec-Fetch-Mode" to "navigate",
+            "Sec-Fetch-Dest" to "document"
+        )
+
+        var htmlFallback: ParseResult? = null
+        for (path in paths) {
+            val page = runCatching { ctx.http.get("https://www.instagram.com/$path/$code/", anonHeaders) }.getOrNull() ?: continue
+            val html = page.body
+            if (!page.isSuccessful || html.isNullOrBlank()) continue
+
+            // 1. 直接解析内嵌 data-sjs / xdt_api JSON
+            val direct = runCatching { extractFromPageHtml(html, sourceUrl, code) }.getOrNull()
+            if (direct != null && !direct.isEmpty) {
+                val hasVideo = direct.media.any { it.kind == MediaKind.VIDEO }
+                if (hasVideo || (!isReel && direct.media.size > 1)) {
+                    ctx.log(id, "免登录直连 HTML 成功: media=${direct.media.size}")
+                    return direct.copy(resolverId = "$id-public-html", source = ParseSource.OFFICIAL)
+                }
+                if (!isReel && htmlFallback == null) {
+                    htmlFallback = direct.copy(resolverId = "$id-public-html", source = ParseSource.OFFICIAL)
+                }
+            }
+
+            // 2. 尝试匿名 GraphQL（携带页内 LSD 与访客 csrftoken）
+            val lsd = extractLsdToken(html)
+            if (!lsd.isNullOrBlank()) {
+                val csrf = extractCsrfToken(html, page, "")
+                val guestCookie = if (csrf.isNotBlank()) "csrftoken=$csrf" else ""
+                val gql = runCatching {
+                    queryGraphQl(code, path, lsd, csrf, guestCookie, "$id-public-gql", ctx)
+                }.getOrNull()
+                if (gql != null && !gql.isEmpty && (!isReel || gql.media.any { it.kind == MediaKind.VIDEO })) {
+                    ctx.log(id, "免登录匿名 GraphQL 成功: media=${gql.media.size}")
+                    return gql.copy(source = ParseSource.OFFICIAL)
+                }
+            }
+        }
+        return htmlFallback
+    }
+
+    private fun extractLsdToken(html: String): String? =
+        Regex(""""LSD",\[\],\{"token":"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+            ?: Regex(""""lsd":"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+            ?: Regex("""\["LSD",\[\],\{"token":"([^"]+)"\]""").find(html)?.groupValues?.getOrNull(1)
+
+    private fun extractCsrfToken(html: String, page: com.clipdown.parser.http.HttpResponse, cookie: String): String {
         val csrfFromSetCookie = page.headers.values("Set-Cookie")
             .firstNotNullOfOrNull { Regex("""csrftoken=([^;]+)""").find(it)?.groupValues?.getOrNull(1) }
-        val extractedCsrf = Regex("csrftoken=([^;]+)").find(cookie)?.groupValues?.getOrNull(1)
+        return Regex("csrftoken=([^;]+)").find(cookie)?.groupValues?.getOrNull(1)
             ?: Regex(""""(?:csrf_token|csrftoken)":"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
             ?: csrfFromSetCookie
             ?: ""
-        val effectiveCookie = if (cookie.contains("csrftoken=")) cookie
-        else if (extractedCsrf.isNotBlank()) "$cookie; csrftoken=$extractedCsrf"
-        else cookie
+    }
 
+    private fun queryGraphQl(
+        code: String,
+        path: String,
+        lsd: String,
+        extractedCsrf: String,
+        effectiveCookie: String,
+        resolverId: String,
+        ctx: ParseContext
+    ): ParseResult {
         val variables = """{"shortcode":"$code","fetch_tagged_user_count":null,"hoisted_comment_id":null,"hoisted_reply_id":null}"""
-        val apiHeaders = mapOf(
-            "User-Agent" to ctx.ua(desktop = false),
-            "X-IG-App-ID" to "936619743392459",
-            "X-CSRF-Token" to extractedCsrf,
-            "X-CSRFToken" to extractedCsrf,
-            "X-FB-LSD" to lsd,
-            "X-ASBD-ID" to "129477",
-            "X-FB-Friendly-Name" to "PolarisPostActionLoadPostQueryQuery",
-            "X-Requested-With" to "XMLHttpRequest",
-            "Referer" to "https://www.instagram.com/$path/$code/",
-            "Cookie" to effectiveCookie,
-            "Accept" to "*/*"
-        )
+        val apiHeaders = buildMap {
+            put("User-Agent", ctx.ua(desktop = false))
+            put("X-IG-App-ID", "936619743392459")
+            if (extractedCsrf.isNotBlank()) {
+                put("X-CSRF-Token", extractedCsrf)
+                put("X-CSRFToken", extractedCsrf)
+            }
+            put("X-FB-LSD", lsd)
+            put("X-ASBD-ID", "129477")
+            put("X-FB-Friendly-Name", "PolarisPostActionLoadPostQueryQuery")
+            put("X-Requested-With", "XMLHttpRequest")
+            put("Referer", "https://www.instagram.com/$path/$code/")
+            if (effectiveCookie.isNotBlank()) put("Cookie", effectiveCookie)
+            put("Accept", "*/*")
+        }
 
         var body: String? = null
-        for (docId in listOf("8845758582119845", "7950326061742207")) {
+        for (docId in GRAPHQL_DOC_IDS) {
             val form = "lsd=${urlEncode(lsd)}&fb_api_caller_class=RelayModern&fb_api_req_friendly_name=PolarisPostActionLoadPostQueryQuery&variables=${urlEncode(variables)}&doc_id=$docId&server_timestamps=true"
-            for (endpoint in listOf("https://www.instagram.com/api/graphql", "https://www.instagram.com/graphql/query")) {
+            for (endpoint in listOf("https://www.instagram.com/graphql/query", "https://www.instagram.com/api/graphql")) {
                 val resp = runCatching { ctx.http.postForm(endpoint, form, apiHeaders) }.getOrNull()
                 if (resp != null && resp.isSuccessful && !resp.body.isNullOrBlank() && resp.body.trimStart().startsWith("{")) {
                     body = resp.body
@@ -318,7 +406,15 @@ class InstagramParser : PlatformParser {
                 throw ParseException("GraphQL 无媒体数据", platform)
             }
 
-        return parseMediaNode(node, code, "$id-private", ctx)
+        return parseMediaNode(node, code, resolverId, ctx)
+    }
+
+    companion object {
+        private val GRAPHQL_DOC_IDS = listOf(
+            "8845758582119845",
+            "10015901848480474",
+            "7950326061742207"
+        )
     }
 
     private fun parseMediaNode(
@@ -696,9 +792,19 @@ class InstagramParser : PlatformParser {
 
     private fun parseEmbed(html: String, sourceUrl: String, code: String, ctx: ParseContext): ParseResult {
         val isReel = sourceUrl.contains("/reel/", ignoreCase = true) || sourceUrl.contains("/reels/", ignoreCase = true)
-        val media = mutableListOf<MediaItem>()
         val igHeaders = mapOf("Referer" to "https://www.instagram.com/")
 
+        // 0. 优先解析 embed 页内嵌的 gql_data / shortcode_media JSON（支持完整图集与 Reel 视频）
+        val embedNode = extractEmbedShortcodeNode(html)
+        if (embedNode != null) {
+            val fromGql = runCatching { parseMediaNode(embedNode, code, "$id-embed-gql", ctx) }.getOrNull()
+            if (fromGql != null && !fromGql.isEmpty && (!isReel || fromGql.media.any { it.kind == MediaKind.VIDEO })) {
+                ctx.log(id, "embed gql_data 成功 media=${fromGql.media.size}")
+                return fromGql.copy(source = ParseSource.OFFICIAL)
+            }
+        }
+
+        val media = mutableListOf<MediaItem>()
         val segment = ownCodeSegment(html, code)
 
         HtmlUtil.jsonField(segment, "video_url").firstOrNull()?.let { u ->
@@ -774,6 +880,46 @@ class InstagramParser : PlatformParser {
             warning = if (media.none { it.kind == MediaKind.VIDEO } && images.size <= 1)
                 "多图作品需要登录态才能全部获取" else null
         )
+    }
+
+    /** 从 embed HTML 中提取内嵌的 gql_data.shortcode_media / shortcode_media JSON 节点（兼容转义 JSON 字符串） */
+    private fun extractEmbedShortcodeNode(html: String): JsonObject? {
+        val candidates = mutableListOf<String>()
+        // 1. 直接 JSON 对象： "gql_data": { ... } 或 "shortcode_media": { ... }
+        for (key in listOf("\"gql_data\":", "\"shortcode_media\":")) {
+            var pos = html.indexOf(key)
+            while (pos >= 0) {
+                var start = pos + key.length
+                while (start < html.length && html[start].isWhitespace()) start++
+                if (start < html.length && html[start] == '{') {
+                    balancedSlice(html, start, '{', '}')?.let { candidates.add(it) }
+                }
+                pos = html.indexOf(key, pos + key.length)
+            }
+        }
+        // 2. 转义 JSON 字符串形态： \"gql_data\":{\"shortcode_media\":...}（常见于 __additionalDataLoaded / contextJSON）
+        val contextRegex = Regex(""""contextJSON"\s*:\s*"((?:[^"\\]|\\.)*)"""")
+        contextRegex.findAll(html).forEach { m ->
+            val unescaped = runCatching { HtmlUtil.unescapeJsonOf(m.groupValues[1]) }.getOrNull() ?: return@forEach
+            if (unescaped.contains("shortcode_media") || unescaped.contains("gql_data")) {
+                candidates.add(unescaped)
+            }
+        }
+
+        for (raw in candidates) {
+            val el = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: continue
+            val gql = el["gql_data"]?.jsonObject
+            val node = gql?.get("shortcode_media")?.jsonObject
+                ?: el["shortcode_media"]?.jsonObject
+                ?: el["xdt_shortcode_media"]?.jsonObject
+                ?: el.takeIf {
+                    it.containsKey("video_url") || it.containsKey("video_versions") ||
+                        it.containsKey("edge_sidecar_to_children") || it.containsKey("carousel_media") ||
+                        it.containsKey("display_url")
+                }
+            if (node != null) return node
+        }
+        return null
     }
 
     private fun JsonObject.str(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
