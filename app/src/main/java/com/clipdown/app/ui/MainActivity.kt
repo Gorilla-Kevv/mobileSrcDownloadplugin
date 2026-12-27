@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -27,18 +29,16 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
-import android.widget.Toast
-import com.clipdown.app.data.CookieStore
-import com.clipdown.parser.model.Platform
-import com.clipdown.parser.parsers.IgRiskGuard
-import java.net.URLDecoder
 import com.clipdown.app.clip.ClipboardMonitor
+import com.clipdown.app.data.CookieStore
 import com.clipdown.app.data.SettingsRepository
 import com.clipdown.app.floatwindow.FloatingWindowService
 import com.clipdown.app.ui.nav.AppNav
 import com.clipdown.app.ui.theme.ClipDownTheme
 import com.clipdown.app.update.UpdateCenter
 import com.clipdown.app.update.UpdateLaunchDialog
+import com.clipdown.parser.model.Platform
+import com.clipdown.parser.parsers.IgRiskGuard
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -48,6 +48,13 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { /* 结果不影响主流程，下载时再提示即可 */ }
 
+    /** singleTop 模式下 onNewIntent 也能驱动 Compose 切页/自动解析 */
+    private var openParseNonce by mutableIntStateOf(0)
+    private var openProfileNonce by mutableIntStateOf(0)
+
+    /** 外部 DeepLink 回传的待确认 Cookie（必须经用户显式确认才覆盖写入，防会话固定攻击） */
+    private var pendingCookieImport by mutableStateOf<Pair<Platform, String>?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ClipboardMonitor.onForeground()
@@ -56,15 +63,9 @@ class MainActivity : ComponentActivity() {
             requestNotification.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
+        applyNavigationExtras(intent)
         handleDeepLink(intent)
-        val openParse = intent?.getBooleanExtra(EXTRA_OPEN_PARSE, false) ?: false
-        val openProfile = intent?.getBooleanExtra(EXTRA_OPEN_PROFILE, false) ?: false
-        // 演示入口：注入主页演示数据并直接打开主页页，用于无网络/无 Cookie 时走查版式
-        //   adb shell am start -n com.clipdown.app/.ui.MainActivity --ez demo_profile true
-        val demoProfile = intent?.getBooleanExtra(EXTRA_DEMO_PROFILE, false) ?: false
-        if (demoProfile) {
-            com.clipdown.app.ui.profile.ProfileCenter.injectDemo()
-        }
+
         setContent {
             ClipDownTheme {
                 LaunchedEffect(Unit) { ClipboardMonitor.readAndSubmit(com.clipdown.app.clip.LinkSource.FOREGROUND_CLIP) }
@@ -73,7 +74,45 @@ class MainActivity : ComponentActivity() {
                 UpdateLaunchDialog()
                 // 悬浮球权限失效智能引导弹窗（清理缓存/数据后自动引导授权）
                 FloatPermissionGuidanceDialog()
-                AppNav(openParse = openParse, openProfile = openProfile || demoProfile)
+
+                pendingCookieImport?.let { (platform, cookie) ->
+                    AlertDialog(
+                        onDismissRequest = { pendingCookieImport = null },
+                        title = { Text("确认导入登录态", style = MaterialTheme.typography.titleMedium) },
+                        text = {
+                            Text(
+                                "外部链接请求将 ${platform.displayName} 的 Cookie 写入本地登录态（将覆盖原有凭据）。\n\n仅在你刚刚主动运行浏览器书签脚本时点「确认导入」。",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    CookieStore.put(this@MainActivity, platform, cookie)
+                                    IgRiskGuard.reset()
+                                    pendingCookieImport = null
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "✓ 已成功导入 ${platform.displayName} 登录态！",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            ) {
+                                Text("确认导入", color = MaterialTheme.colorScheme.primary)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingCookieImport = null }) {
+                                Text("取消")
+                            }
+                        }
+                    )
+                }
+
+                AppNav(
+                    openParseNonce = openParseNonce,
+                    openProfileNonce = openProfileNonce
+                )
             }
         }
     }
@@ -97,6 +136,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        applyNavigationExtras(intent)
         handleDeepLink(intent)
     }
 
@@ -105,16 +145,33 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    private fun applyNavigationExtras(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_OPEN_PARSE, false)) {
+            openParseNonce++
+        }
+        val openProfile = intent.getBooleanExtra(EXTRA_OPEN_PROFILE, false)
+        val demoProfile = intent.getBooleanExtra(EXTRA_DEMO_PROFILE, false)
+        if (demoProfile) {
+            com.clipdown.app.ui.profile.ProfileCenter.injectDemo()
+        }
+        if (openProfile || demoProfile) {
+            openProfileNonce++
+        }
+    }
+
     /**
      * 处理来自外部浏览器书签脚本 (Bookmarklet) 的 DeepLink Cookie 回传。
      * 协议格式：clipdown://cookie?platform=instagram&data=<cookie>
+     *
+     * 注意：Uri.getQueryParameter 已完成一次 URL 解码，绝不能再调用 URLDecoder.decode，
+     * 否则 sessionid 中的 `%3A` 与 `+` 会被二次破坏。
      */
     private fun handleDeepLink(intent: Intent?) {
         val uri = intent?.data ?: return
         if (uri.scheme?.lowercase() != "clipdown") return
         val host = uri.host?.lowercase() ?: return
 
-        // 电脑生成二维码，手机扫描后直接确认；也支持外部系统相机扫码回传。
         if (host == "pair") {
             startActivity(Intent(this, com.clipdown.app.sync.PairScanActivity::class.java).apply {
                 putExtra(com.clipdown.app.sync.PairScanActivity.EXTRA_PAYLOAD, uri.toString())
@@ -133,23 +190,17 @@ class MainActivity : ComponentActivity() {
             it.id.equals(platformStr, ignoreCase = true) || it.displayName.equals(platformStr, ignoreCase = true)
         } ?: Platform.INSTAGRAM
 
-        val decodedCookie = runCatching { URLDecoder.decode(rawCookie, "UTF-8") }
-            .getOrDefault(rawCookie)
-            .trim()
+        val cleanCookie = CookieStore.sanitize(rawCookie)
 
-        if (CookieStore.isValidSessionCookie(targetPlatform, decodedCookie)) {
-            CookieStore.put(this, targetPlatform, decodedCookie)
-            IgRiskGuard.reset()
-            Toast.makeText(
-                this,
-                "✓ 已通过手机浏览器成功导入 ${targetPlatform.displayName} 登录态！\n已自动解除风控限制，随时可开始解析。",
-                Toast.LENGTH_LONG
-            ).show()
+        if (CookieStore.isValidSessionCookie(targetPlatform, cleanCookie)) {
+            pendingCookieImport = targetPlatform to cleanCookie
         } else {
             val tokenName = when (targetPlatform) {
                 Platform.INSTAGRAM -> "sessionid"
                 Platform.XIAOHONGSHU -> "web_session"
-                Platform.FACEBOOK -> "c_user"
+                Platform.X -> "auth_token"
+                Platform.YOUTUBE -> "SAPISID / LOGIN_INFO"
+                Platform.FACEBOOK -> "c_user 与 xs"
                 else -> "核心鉴权令牌"
             }
             Toast.makeText(

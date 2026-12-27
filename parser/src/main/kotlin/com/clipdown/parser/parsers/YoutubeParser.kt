@@ -58,7 +58,9 @@ class YoutubeParser : PlatformParser {
 
     private fun tryPiped(base: String, videoId: String, url: String, ctx: ParseContext): ParseResult? {
         val headers = mapOf("User-Agent" to ctx.config.userAgents.desktop, "Accept" to "application/json")
-        val body = ctx.http.get("$base/streams/$videoId", headers).body ?: return null
+        val resp = ctx.http.getWithTimeout("$base/streams/$videoId", headers, PIPED_TIMEOUT_MS)
+        if (!resp.isSuccessful) return null
+        val body = resp.body ?: return null
         val root = json.parseToJsonElement(body).jsonObject
 
         val title = root["title"]?.jsonPrimitive?.contentOrNull
@@ -67,12 +69,25 @@ class YoutubeParser : PlatformParser {
 
         val media = mutableListOf<MediaItem>()
 
-        // 合并流（videoStreams）：直接可播的 mp4；HLS 流标记为播放列表交给 M3u8 下载器
+        // 先找最佳音频流，供 videoOnly 自适应高清视频轨合并使用（避免下出无声视频）
+        val bestAudioUrl = root["audioStreams"]?.jsonArray
+            ?.mapNotNull { el ->
+                val o = el.jsonObject
+                val u = o["url"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val mime = o["mimeType"]?.jsonPrimitive?.contentOrNull.orEmpty().lowercase()
+                val br = o["bitrate"]?.jsonPrimitive?.intOrNull ?: 0
+                Triple(u, mime.contains("mp4") || mime.contains("m4a"), br)
+            }
+            ?.sortedWith(compareByDescending<Triple<String, Boolean, Int>> { it.second }.thenByDescending { it.third })
+            ?.firstOrNull()?.first
+
+        // 合并流 / 自适应视频流 / HLS 流
         root["videoStreams"]?.jsonArray?.forEachIndexed { i, el ->
             val o = el.jsonObject
             val u = o["url"]?.jsonPrimitive?.contentOrNull ?: return@forEachIndexed
             val format = o["format"]?.jsonPrimitive?.contentOrNull ?: ""
             val mime = o["mimeType"]?.jsonPrimitive?.contentOrNull ?: ""
+            val bitrateKbps = o["bitrate"]?.jsonPrimitive?.intOrNull?.let { if (it >= 1000) it / 1000 else it }
             val isHls = format == "HLS" || format == "MIME_TYPE_VIDEO_HLS" ||
                 mime.contains("mpegurl", ignoreCase = true) || u.substringBefore('?').endsWith(".m3u8")
             if (isHls) {
@@ -82,6 +97,7 @@ class YoutubeParser : PlatformParser {
                     kind = MediaKind.VIDEO,
                     quality = o["quality"]?.jsonPrimitive?.contentOrNull ?: "HLS",
                     rank = 90 - i,
+                    bitrateKbps = bitrateKbps,
                     container = "m3u8",
                     mimeType = "application/x-mpegurl",
                     isPlaylist = true,
@@ -89,15 +105,19 @@ class YoutubeParser : PlatformParser {
                 )
                 return@forEachIndexed
             }
+            val videoOnly = o["videoOnly"]?.jsonPrimitive?.contentOrNull.equals("true", ignoreCase = true)
+            val attachAudio = if (videoOnly) bestAudioUrl else null
             media += MediaItem(
                 id = "yt-v-$i",
                 url = u,
                 kind = MediaKind.VIDEO,
                 quality = o["quality"]?.jsonPrimitive?.contentOrNull ?: "默认",
                 rank = 100 - i,
-                bitrateKbps = o["bitrate"]?.jsonPrimitive?.intOrNull,
+                bitrateKbps = bitrateKbps,
                 container = "mp4",
                 mimeType = "video/mp4",
+                audioUrl = attachAudio,
+                needsRemux = attachAudio != null,
                 fileNameHint = title
             )
         }
@@ -106,13 +126,14 @@ class YoutubeParser : PlatformParser {
         root["audioStreams"]?.jsonArray?.take(2)?.forEachIndexed { i, el ->
             val o = el.jsonObject
             val u = o["url"]?.jsonPrimitive?.contentOrNull ?: return@forEachIndexed
+            val bitrateKbps = o["bitrate"]?.jsonPrimitive?.intOrNull?.let { if (it >= 1000) it / 1000 else it }
             media += MediaItem(
                 id = "yt-a-$i",
                 url = u,
                 kind = MediaKind.AUDIO,
                 quality = "音频 ${o["quality"]?.jsonPrimitive?.contentOrNull ?: ""}".trim(),
                 rank = 50 - i,
-                bitrateKbps = o["bitrate"]?.jsonPrimitive?.intOrNull,
+                bitrateKbps = bitrateKbps,
                 container = "m4a",
                 mimeType = "audio/mp4"
             )
@@ -130,5 +151,9 @@ class YoutubeParser : PlatformParser {
             source = ParseSource.REMOTE,
             warning = "通过公开中继实例解析，稳定性取决于实例可用性"
         )
+    }
+
+    private companion object {
+        const val PIPED_TIMEOUT_MS = 5_000L
     }
 }

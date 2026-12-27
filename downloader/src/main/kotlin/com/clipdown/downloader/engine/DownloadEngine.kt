@@ -1,6 +1,8 @@
 package com.clipdown.downloader.engine
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.clipdown.downloader.TaskRepository
 import com.clipdown.downloader.db.TaskDatabase
 import com.clipdown.downloader.model.DownloadConfig
@@ -10,8 +12,11 @@ import com.clipdown.downloader.model.TaskEntity
 import com.clipdown.downloader.model.TaskKind
 import com.clipdown.downloader.notify.DownloadNotifier
 import com.clipdown.downloader.storage.MediaStoreWriter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -60,8 +65,12 @@ class DownloadEngine(
     private val httpFile = HttpFileDownloader(client, config.connectTimeoutMs, config.readTimeoutMs)
     private val m3u8 = M3u8Downloader(client, config.segmentConcurrency)
 
+    private data class TaskExecution(val execJob: Job, val reportJob: Job)
+
     private val queue = Channel<String>(Channel.UNLIMITED)
-    private val jobs = ConcurrentHashMap<String, Job>()
+    private val jobs = ConcurrentHashMap<String, TaskExecution>()
+    private val inFlightIds = ConcurrentHashMap.newKeySet<String>()
+    private val enqueueLock = Any()
     private val speedTrackers = ConcurrentHashMap<String, SpeedTracker>()
 
     private val sessionCompleted = AtomicInteger(0)
@@ -115,11 +124,21 @@ class DownloadEngine(
             db.listLegacyDualCopies().forEach { (id, path) ->
                 val task = db.get(id) ?: return@forEach
                 val albumReadable = task.localUri?.let { uriStr ->
-                    runCatching {
-                        context.contentResolver.openAssetFileDescriptor(
-                            android.net.Uri.parse(uriStr), "r"
-                        )?.use { it.length }
-                    }.getOrNull() != null
+                    val parsed = runCatching { android.net.Uri.parse(uriStr) }.getOrNull()
+                    when {
+                        parsed != null && parsed.scheme == "content" -> runCatching {
+                            context.contentResolver.openAssetFileDescriptor(parsed, "r")?.use { it.length }
+                        }.getOrNull() != null
+                        parsed != null && parsed.scheme == "file" -> parsed.path?.let { p ->
+                            val lf = File(p)
+                            lf.exists() && lf.length() > 0
+                        } ?: false
+                        uriStr.startsWith("/") -> {
+                            val lf = File(uriStr)
+                            lf.exists() && lf.length() > 0
+                        }
+                        else -> false
+                    }
                 } ?: false
                 if (!albumReadable) return@forEach
 
@@ -139,14 +158,7 @@ class DownloadEngine(
 
     fun activeCount(): Int {
         val dbCount = runCatching { db.activeCount() }.getOrDefault(0)
-        // 自愈防护：若内存中当前无作业且任务队列已空，但数据库由于历史崩溃/异常仍残留非终态任务，
-        // 自动触发 resetOrphans 重置孤儿任务，彻底防止 activeCount 永久卡死大于 0
-        if (jobs.isEmpty() && dbCount > 0) {
-            db.resetOrphans()
-            repository.refresh()
-            return 0
-        }
-        return dbCount
+        return maxOf(inFlightIds.size, dbCount)
     }
 
     fun foregroundNotification() = notifier.foregroundNotification(
@@ -164,19 +176,25 @@ class DownloadEngine(
     }
 
     fun enqueue(task: TaskEntity) {
-        if (activeCount() == 0) {
-            sessionCompleted.set(0)
-            sessionFailed.set(0)
+        synchronized(enqueueLock) {
+            if (activeCount() == 0) {
+                sessionCompleted.set(0)
+                sessionFailed.set(0)
+            }
+            inFlightIds.add(task.id)
+            db.insert(task)
         }
-        db.insert(task)
         repository.refresh()
         refreshForegroundNotification()
         queue.trySend(task.id)
     }
 
     fun pause(taskId: String) {
-        jobs[taskId]?.cancel()
-        jobs.remove(taskId)
+        inFlightIds.remove(taskId)
+        jobs.remove(taskId)?.let {
+            it.execJob.cancel()
+            it.reportJob.cancel()
+        }
         db.updateStatus(taskId, DownloadStatus.PAUSED)
         notifier.cancel(taskId)
         repository.refresh()
@@ -184,13 +202,16 @@ class DownloadEngine(
     }
 
     fun resume(taskId: String) {
-        val t = db.get(taskId) ?: return
-        if (t.status.isActive) return
-        if (activeCount() == 0) {
-            sessionCompleted.set(0)
-            sessionFailed.set(0)
+        synchronized(enqueueLock) {
+            val t = db.get(taskId) ?: return
+            if (t.status.isActive || inFlightIds.contains(taskId)) return
+            if (activeCount() == 0) {
+                sessionCompleted.set(0)
+                sessionFailed.set(0)
+            }
+            inFlightIds.add(taskId)
+            db.updateStatus(taskId, DownloadStatus.PENDING)
         }
-        db.updateStatus(taskId, DownloadStatus.PENDING)
         repository.refresh()
         refreshForegroundNotification()
         queue.trySend(taskId)
@@ -199,8 +220,11 @@ class DownloadEngine(
     fun retry(taskId: String) = resume(taskId)
 
     fun cancel(taskId: String) {
-        jobs[taskId]?.cancel()
-        jobs.remove(taskId)
+        inFlightIds.remove(taskId)
+        jobs.remove(taskId)?.let {
+            it.execJob.cancel()
+            it.reportJob.cancel()
+        }
         db.updateStatus(taskId, DownloadStatus.CANCELED)
         notifier.cancel(taskId)
         repository.refresh()
@@ -208,86 +232,124 @@ class DownloadEngine(
     }
 
     fun cancelAll() {
-        jobs.keys.toList().forEach { cancel(it) }
+        (jobs.keys.toSet() + inFlightIds.toSet()).forEach { cancel(it) }
         refreshForegroundNotification()
     }
 
+    private fun isUnmeteredNetwork(): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }.getOrDefault(true)
+
     private suspend fun runTask(taskId: String) {
-        var attempt = 0
-        while (attempt <= config.maxRetry) {
-            val task = db.get(taskId) ?: return
-            if (task.status == DownloadStatus.CANCELED || task.status == DownloadStatus.PAUSED) return
+        try {
+            var attempt = 0
+            while (attempt <= config.maxRetry) {
+                val task = db.get(taskId) ?: return
+                if (task.status == DownloadStatus.CANCELED ||
+                    task.status == DownloadStatus.PAUSED ||
+                    task.status == DownloadStatus.COMPLETED
+                ) return
 
-            db.updateStatus(taskId, DownloadStatus.DOWNLOADING)
-            repository.refresh()
-            refreshForegroundNotification()
-
-            // 关键：任务启动进入 DOWNLOADING 瞬间，立即发出初始进度通知（0%），消除 500ms 盲区
-            notifier.notifyProgress(
-                task,
-                ProgressEvent(taskId, task.downloadedBytes, task.totalBytes, 0, DownloadStatus.DOWNLOADING)
-            )
-
-            val state = HttpFileDownloader.State(
-                downloaded = task.downloadedBytes,
-                total = task.totalBytes
-            )
-            val job = scope.launch { reportLoop(taskId, state) }
-            jobs[taskId] = job
-
-            val result = runCatching { execute(task, state) }
-
-            job.cancelAndJoin()
-            jobs.remove(taskId)
-            speedTrackers.remove(taskId)
-
-            val failure = result.exceptionOrNull()
-            when {
-                result.isSuccess -> {
-                    sessionCompleted.incrementAndGet()
-                    db.get(taskId)?.let { notifier.notifyFinished(it) }
-                    repository.refresh()
-                    refreshForegroundNotification()
-                    listener?.onTaskUpdated(db.get(taskId) ?: return)
-                    return
-                }
-                failure is DownloadCanceledException -> {
-                    val current = db.get(taskId)
-                    if (current?.status != DownloadStatus.PAUSED && current?.status != DownloadStatus.CANCELED) {
-                        db.updateStatus(taskId, DownloadStatus.PAUSED)
-                    }
+                if (config.wifiOnly && !isUnmeteredNetwork()) {
+                    db.updateStatus(taskId, DownloadStatus.PAUSED, "当前仅允许在 Wi-Fi 网络下下载")
                     repository.refresh()
                     refreshForegroundNotification()
                     return
                 }
-                else -> {
-                    attempt++
-                    db.incrementRetry(taskId)
-                    // 当多次断点续传重试仍不通过时，清理可能因中断损坏或错位的半截文件，在末次重试时从 0 字节全新拉取
-                    val targetFile = File(workDir, task.fileName)
-                    if (attempt >= 3 && targetFile.exists()) {
-                        targetFile.delete()
-                    }
-                    if (attempt > config.maxRetry) {
-                        // 诊断日志：终态失败此前完全静默（阶段 17 排查 403 时 logcat 无任何线索）
-                        android.util.Log.w(
-                            "DownloadEngine",
-                            "终态失败 ${task.fileName}: ${failure?.message} | ${task.url}"
-                        )
-                        db.updateStatus(taskId, DownloadStatus.FAILED, failure?.message ?: "下载失败")
-                        _progress.tryEmit(
-                            ProgressEvent(taskId, task.downloadedBytes, task.totalBytes, 0, DownloadStatus.FAILED)
-                        )
-                        sessionFailed.incrementAndGet()
+
+                db.updateStatus(taskId, DownloadStatus.DOWNLOADING)
+                repository.refresh()
+                refreshForegroundNotification()
+
+                // 关键：任务启动进入 DOWNLOADING 瞬间，立即发出初始进度通知（0%），消除 500ms 盲区
+                notifier.notifyProgress(
+                    task,
+                    ProgressEvent(taskId, task.downloadedBytes, task.totalBytes, 0, DownloadStatus.DOWNLOADING)
+                )
+
+                val state = HttpFileDownloader.State(
+                    downloaded = task.downloadedBytes,
+                    total = task.totalBytes
+                )
+                val reportJob = scope.launch { reportLoop(taskId, state) }
+                val execDeferred = scope.async(Dispatchers.IO) { execute(task, state) }
+                jobs[taskId] = TaskExecution(execJob = execDeferred, reportJob = reportJob)
+
+                val result = runCatching { execDeferred.await() }
+
+                reportJob.cancelAndJoin()
+                jobs.remove(taskId)
+                speedTrackers.remove(taskId)
+
+                val failure = result.exceptionOrNull()
+                if (failure is CancellationException && !currentCoroutineContext().isActive) {
+                    throw failure
+                }
+
+                when {
+                    result.isSuccess -> {
+                        inFlightIds.remove(taskId)
+                        sessionCompleted.incrementAndGet()
                         db.get(taskId)?.let { notifier.notifyFinished(it) }
-                        notifier.cancel(taskId)
+                        repository.refresh()
+                        refreshForegroundNotification()
+                        listener?.onTaskUpdated(db.get(taskId) ?: return)
+                        return
+                    }
+                    failure is DownloadCanceledException || failure is CancellationException -> {
+                        inFlightIds.remove(taskId)
+                        val current = db.get(taskId)
+                        if (current?.status != DownloadStatus.PAUSED && current?.status != DownloadStatus.CANCELED) {
+                            db.updateStatus(taskId, DownloadStatus.PAUSED)
+                        }
                         repository.refresh()
                         refreshForegroundNotification()
                         return
                     }
-                    delay(config.retryBackoffMs * attempt)
+                    else -> {
+                        attempt++
+                        db.incrementRetry(taskId)
+                        val targetFile = File(workDir, task.fileName)
+                        val httpFailure = failure as? DownloadHttpException
+                        val isCorruptOr416 = httpFailure?.code == 416 ||
+                            failure?.message?.let { msg ->
+                                msg.contains("文件头") || msg.contains("截断") || msg.contains("损坏") || msg.contains("为空")
+                            } == true
+                        // 完整性校验失败 / 416 / 多次续传仍不通过时，立即删掉可能损坏的残留文件从 0 字节重拉
+                        if ((isCorruptOr416 || attempt >= 3) && targetFile.exists()) {
+                            targetFile.delete()
+                        }
+                        if (attempt > config.maxRetry) {
+                            inFlightIds.remove(taskId)
+                            // 诊断日志：终态失败此前完全静默（阶段 17 排查 403 时 logcat 无任何线索）
+                            android.util.Log.w(
+                                "DownloadEngine",
+                                "终态失败 ${task.fileName}: ${failure?.message} | ${task.url}"
+                            )
+                            db.updateStatus(taskId, DownloadStatus.FAILED, failure?.message ?: "下载失败")
+                            _progress.tryEmit(
+                                ProgressEvent(taskId, task.downloadedBytes, task.totalBytes, 0, DownloadStatus.FAILED)
+                            )
+                            sessionFailed.incrementAndGet()
+                            db.get(taskId)?.let { notifier.notifyFinished(it) }
+                            repository.refresh()
+                            refreshForegroundNotification()
+                            return
+                        }
+                        delay(config.retryBackoffMs * attempt)
+                    }
                 }
             }
+        } finally {
+            inFlightIds.remove(taskId)
+            jobs.remove(taskId)
+            speedTrackers.remove(taskId)
         }
     }
 
@@ -311,18 +373,27 @@ class DownloadEngine(
                 val videoFile = File(tmpDir, "video.m4s")
                 val audioFile = File(tmpDir, "audio.m4s")
                 httpFile.download(task.url, videoFile, task.headers, state)
-                if (task.audioUrl != null) {
+                if (task.audioUrl.isNullOrBlank()) {
+                    videoFile.copyTo(target, overwrite = true)
+                } else {
                     val audioState = HttpFileDownloader.State()
                     httpFile.download(task.audioUrl, audioFile, task.audioHeaders, audioState)
-                }
-                val merged = MediaRemuxer.mergeTracks(videoFile, audioFile, target)
-                if (!merged) {
-                    MediaRemuxer.concatSegments(listOf(videoFile, audioFile), target)
+                    val merged = MediaRemuxer.mergeTracks(videoFile, audioFile, target)
+                    if (!merged) {
+                        throw DownloadHttpException(-1, "音视频轨道合并失败（DASH 封装不兼容）")
+                    }
                 }
                 state.downloaded = target.length()
                 state.total = target.length()
                 MediaIntegrityValidator.validate(target, state.total, task.mimeType)
             }
+        }
+
+        // 在落盘相册前再次确认任务未被用户暂停或取消
+        if (!currentCoroutineContext().isActive) throw DownloadCanceledException()
+        val preMergeStatus = db.getById(task.id)?.status
+        if (preMergeStatus == DownloadStatus.PAUSED || preMergeStatus == DownloadStatus.CANCELED) {
+            throw DownloadCanceledException()
         }
 
         db.updateStatus(task.id, DownloadStatus.MERGING)
@@ -332,9 +403,6 @@ class DownloadEngine(
         db.get(task.id)?.let { notifier.notifyMerging(it) }
 
         // 阶段 84：相册是唯一实体，私有目录只做中转。
-        // 旧实现把文件复制进相册后**没有删除源文件**，于是同一份内容同时占
-        // filesDir/downloads 与 Movies/ClipDown 两份空间 —— 这就是「双份存储」的根因。
-        // 文件大小必须在删除前取快照，否则 delete 之后 length() 会变成 0。
         val finalBytes = target.length()
         val uri = if (config.saveToAlbum) {
             MediaStoreWriter.save(
@@ -345,6 +413,16 @@ class DownloadEngine(
                 subDir = config.normalizedSubDir(MediaStoreWriter.DEFAULT_APP_DIR)
             )
         } else null
+
+        // 再次核验取消状态，避免已取消任务被 markCompleted 覆写回 COMPLETED
+        val postSaveStatus = db.getById(task.id)?.status
+        if (!currentCoroutineContext().isActive ||
+            postSaveStatus == DownloadStatus.PAUSED ||
+            postSaveStatus == DownloadStatus.CANCELED
+        ) {
+            if (uri != null) MediaStoreWriter.delete(context, uri.toString())
+            throw DownloadCanceledException()
+        }
 
         // 只有「相册写入成功」才允许删除私有副本；
         // 相册关闭或写入失败时必须保留，否则用户会一份都拿不到。

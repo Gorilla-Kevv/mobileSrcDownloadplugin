@@ -25,7 +25,9 @@ import kotlinx.coroutines.launch
 class DownloadService : Service(), DownloadEngine.EngineListener {
 
     private var idleJob: Job? = null
-    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    @Volatile
+    private var lastStartId: Int = -1
+    private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -48,24 +50,27 @@ class DownloadService : Service(), DownloadEngine.EngineListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         val taskId = intent?.getStringExtra(EXTRA_TASK_ID)
         when (intent?.action) {
-            ACTION_PAUSE -> taskId?.let { DownloadController.pause(it) }
-            ACTION_RESUME -> taskId?.let { DownloadController.resume(it) }
-            ACTION_CANCEL -> taskId?.let { DownloadController.cancel(it) }
+            ACTION_PAUSE -> taskId?.let { runCatching { DownloadController.pause(it) } }
+            ACTION_RESUME -> taskId?.let { runCatching { DownloadController.resume(it) } }
+            ACTION_CANCEL -> taskId?.let { runCatching { DownloadController.cancel(it) } }
             ACTION_STOP -> {
-                DownloadController.engine().cancelAll()
+                // Android 8+ 通过 startForegroundService 启动时必须先调用 startForeground 再停服
+                runCatching { startForegroundCompat() }
+                runCatching { DownloadController.engine().cancelAll() }
                 stopForegroundCompat()
-                stopSelf()
+                stopSelfResult(startId)
                 return START_NOT_STICKY
             }
             else -> Unit
         }
 
-        startForegroundCompat()
+        runCatching { startForegroundCompat() }
         val active = runCatching { DownloadController.engine().activeCount() }.getOrDefault(0)
         onForegroundStateChanged(active)
-        return START_STICKY
+        return if (active > 0) START_STICKY else START_NOT_STICKY
     }
 
     private fun startForegroundCompat() {
@@ -104,21 +109,24 @@ class DownloadService : Service(), DownloadEngine.EngineListener {
     }
 
     override fun onForegroundStateChanged(activeCount: Int) {
-        if (activeCount == 0) {
-            detachForegroundCompat()
-            idleJob?.cancel()
-            idleJob = serviceScope.launch {
-                delay(6000)
-                val currentActive = runCatching { DownloadController.engine().activeCount() }.getOrDefault(0)
-                if (currentActive == 0) {
-                    stopForegroundCompat()
-                    stopSelf()
+        serviceScope.launch(Dispatchers.Main.immediate) {
+            if (activeCount == 0) {
+                detachForegroundCompat()
+                idleJob?.cancel()
+                val stopTargetId = lastStartId
+                idleJob = serviceScope.launch(Dispatchers.Main.immediate) {
+                    delay(6000)
+                    val currentActive = runCatching { DownloadController.engine().activeCount() }.getOrDefault(0)
+                    if (currentActive == 0) {
+                        stopForegroundCompat()
+                        if (stopTargetId != -1) stopSelfResult(stopTargetId) else stopSelf()
+                    }
                 }
+            } else {
+                idleJob?.cancel()
+                idleJob = null
+                runCatching { startForegroundCompat() }
             }
-        } else {
-            idleJob?.cancel()
-            idleJob = null
-            startForegroundCompat()
         }
     }
 

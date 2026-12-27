@@ -85,6 +85,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.clipdown.downloader.model.TaskEntity
 import com.clipdown.app.ui.theme.AppTheme
@@ -130,9 +133,10 @@ fun MediaViewerDialog(
                 .fillMaxSize()
                 .background(Color.Black)
         ) {
-            // 媒体滑动视口（左右拖拽进度或长按2倍速时禁用横向滑动翻页，防止手势冲突）
+            // 媒体滑动视口（按 task.id 绑定槽位，防止删除后复用旧 VideoView；手势交互期间禁用横滑）
             HorizontalPager(
                 state = pagerState,
+                key = { page -> tasks.getOrNull(page)?.id ?: page },
                 userScrollEnabled = !isInteractingWithVideo,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
@@ -383,6 +387,7 @@ private fun VideoPlayerPage(
     onSetShowControls: (Boolean) -> Unit,
     onInteractingChange: (Boolean) -> Unit = {}
 ) {
+    val currentIsCurrentPage by rememberUpdatedState(isCurrentPage)
     val currentOnToggleControls by rememberUpdatedState(onToggleControls)
     val currentOnSetShowControls by rememberUpdatedState(onSetShowControls)
     val currentOnInteractingChange by rememberUpdatedState(onInteractingChange)
@@ -393,6 +398,7 @@ private fun VideoPlayerPage(
     var isPlaying by remember { mutableStateOf(true) }
     var isCompleted by remember { mutableStateOf(false) }
     var isLooping by remember { mutableStateOf(true) }
+    var playbackError by remember(task.id) { mutableStateOf<String?>(null) }
 
     var isSpeedingUp by remember { mutableStateOf(false) }
     var isDraggingProgress by remember { mutableStateOf(false) }
@@ -432,6 +438,25 @@ private fun VideoPlayerPage(
             mediaPlayerRef = null
             currentOnInteractingChange(false)
         }
+    }
+
+    // 应用切后台/息屏时自动暂停播放，避免音频在后台继续泄露
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                setPlaybackSpeed(1.0f)
+                isSpeedingUp = false
+                currentOnInteractingChange(false)
+                val vv = videoViewRef
+                if (vv != null && vv.isPlaying) {
+                    vv.pause()
+                    isPlaying = false
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // 页面切出时暂停，切入时恢复
@@ -492,12 +517,23 @@ private fun VideoPlayerPage(
                         setOnPreparedListener { mp ->
                             mediaPlayerRef = mp
                             isPrepared = true
+                            playbackError = null
                             durationMs = duration.coerceAtLeast(0)
-                            if (isCurrentPage) {
+                            if (currentIsCurrentPage) {
                                 start()
                                 isPlaying = true
                                 isCompleted = false
+                            } else {
+                                isPlaying = false
                             }
+                        }
+                        setOnErrorListener { _, what, extra ->
+                            android.util.Log.w("MediaViewerDialog", "VideoView 播放错误: what=$what extra=$extra")
+                            isPrepared = true
+                            isPlaying = false
+                            playbackError = "无法播放该视频（错误码 $what/$extra），可点右上角用外部播放器打开"
+                            currentOnSetShowControls(true)
+                            true
                         }
                         setOnCompletionListener {
                             setPlaybackSpeed(1.0f)
@@ -652,8 +688,15 @@ private fun VideoPlayerPage(
                     }
             )
 
-            // 缓冲转圈
-            if (!isPrepared) {
+            // 缓冲转圈或播放错误提示
+            if (playbackError != null) {
+                Text(
+                    text = playbackError!!,
+                    color = Color.White.copy(alpha = 0.85f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(horizontal = 24.dp)
+                )
+            } else if (!isPrepared) {
                 CircularProgressIndicator(
                     color = Color.White,
                     modifier = Modifier.size(36.dp)
@@ -967,7 +1010,7 @@ private fun getShareableUri(context: Context, task: TaskEntity): Uri? {
         if (file.exists()) {
             return runCatching {
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            }.getOrNull() ?: Uri.fromFile(file)
+            }.getOrNull()
         }
     }
     return null

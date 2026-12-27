@@ -166,4 +166,27 @@ class MediaIntegrityValidatorTest {
             assertTrue(e.message?.contains("截断") == true)
         }
     }
+
+    @Test
+    fun `png saved with jpg extension passes validation without false positive`() {
+        val validPng = byteArrayOf(
+            0x89.toByte(), 0x50.toByte(), 0x4E.toByte(), 0x47.toByte(),
+            0x0D.toByte(), 0x0A.toByte(), 0x1A.toByte(), 0x0A.toByte(),
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(), 0x42, 0x60, 0x82.toByte()
+        )
+        val file = File(tempDir, "tweet_photo.jpg").apply { writeBytes(validPng) }
+        MediaIntegrityValidator.validate(file, mimeType = "image/jpeg")
+    }
+
+    @Test
+    fun `html error page masquerading as mp4 throws exception`() {
+        val html = "<!DOCTYPE html><html><head><title>403</title></head><body>Forbidden</body></html>".toByteArray()
+        val file = File(tempDir, "fake_video.mp4").apply { writeBytes(html) }
+        try {
+            MediaIntegrityValidator.validate(file, mimeType = "video/mp4")
+            fail("Expected DownloadHttpException for HTML masquerading as MP4")
+        } catch (e: DownloadHttpException) {
+            assertTrue("应提示 HTML 错误页: ${e.message}", e.message?.contains("HTML") == true)
+        }
+    }
 }

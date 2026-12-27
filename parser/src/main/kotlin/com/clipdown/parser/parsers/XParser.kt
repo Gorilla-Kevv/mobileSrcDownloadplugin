@@ -203,7 +203,7 @@ class XParser : PlatformParser {
 
         root["photos"]?.jsonArray?.forEachIndexed { i, el ->
             val u = el.jsonObject.str("url") ?: el.jsonObject.str("expanded_url") ?: return@forEachIndexed
-            val base = u.substringBefore("?format=")
+            val base = u.substringBefore('?')
             media += MediaItem(
                 id = "x-ph-$i",
                 url = "$base?format=jpg&name=orig",
@@ -327,8 +327,12 @@ class XParser : PlatformParser {
         }
         val mediaObj = tweet["media"]?.jsonObject
         val all = (mediaObj?.get("all")?.jsonArray?.takeIf { it.isNotEmpty() }
-            ?: mediaObj?.get("videos")?.jsonArray?.plus(mediaObj["photos"]?.jsonArray ?: JsonArray(emptyList())))
-            ?.takeIf { it.isNotEmpty() }
+            ?: run {
+                val vids = mediaObj?.get("videos")?.jsonArray.orEmpty()
+                val phs = mediaObj?.get("photos")?.jsonArray.orEmpty()
+                JsonArray(vids + phs)
+            })
+            .takeIf { it.isNotEmpty() }
             ?: run {
                 diagnostics += "fxTwitter 返回成功但未包含媒体"
                 return null
@@ -478,14 +482,26 @@ class XParser : PlatformParser {
                 )
             } else {
                 val isGifFile = isGif
+                val isM3u8 = !isGifFile && base.endsWith(".m3u8")
                 out += MediaItem(
                     id = "x-vx-v-$i",
                     url = u,
                     kind = if (isGifFile) MediaKind.IMAGE else MediaKind.VIDEO,
                     quality = if (isGifFile) "GIF 原图" else "视频 ${out.size + 1}",
                     rank = 100 - i,
-                    container = if (isGifFile) "gif" else if (base.endsWith(".webm")) "webm" else "mp4",
-                    mimeType = if (isGifFile) "image/gif" else if (base.endsWith(".webm")) "video/webm" else "video/mp4",
+                    container = when {
+                        isGifFile -> "gif"
+                        isM3u8 -> "m3u8"
+                        base.endsWith(".webm") -> "webm"
+                        else -> "mp4"
+                    },
+                    mimeType = when {
+                        isGifFile -> "image/gif"
+                        isM3u8 -> "application/x-mpegurl"
+                        base.endsWith(".webm") -> "video/webm"
+                        else -> "video/mp4"
+                    },
+                    isPlaylist = isM3u8,
                     headers = xHeaders
                 )
             }

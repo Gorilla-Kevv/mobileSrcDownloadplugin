@@ -94,27 +94,41 @@ class TiktokParser : PlatformParser {
 
     private fun collectVideos(blob: String, html: String): List<String> {
         val out = linkedSetOf<String>()
-        // bitRateInfo 内的 PlayAddr.Url 通常是最高质量且无水印
-        HtmlUtil.jsonField(blob, "PlayAddr").forEach { raw ->
-            Regex("""Url\\?"\s*:\s*\\?"([^"\\]+)""").find(raw)?.groupValues?.getOrNull(1)?.let { out.add(it) }
-            if (raw.startsWith("http")) out.add(raw)
+        // bitRateInfo 内的 PlayAddr.UrlList[] 通常是最高质量且无水印
+        Regex(""""PlayAddr"\s*:\s*\{[\s\S]{0,1200}?"UrlList"\s*:\s*\[(.*?)\]""").findAll(blob).forEach { m ->
+            Regex(""""((?:[^"\\]|\\.)*)"""").findAll(m.groupValues[1]).forEach { u ->
+                val decoded = HtmlUtil.unescapeJsonOf(u.groupValues[1])
+                if (decoded.startsWith("http")) out.add(decoded)
+            }
         }
         listOf("playAddr", "downloadAddr", "playUrl", "downloadUrl").forEach { key ->
-            HtmlUtil.jsonField(blob, key).forEach { if (it.startsWith("http")) out.add(it) }
+            HtmlUtil.jsonField(blob, key).forEach {
+                val decoded = HtmlUtil.unescapeJsonOf(it)
+                if (decoded.startsWith("http")) out.add(decoded)
+            }
         }
-        Regex("""(https://[a-z0-9.\-]*tiktokcdn[a-z0-9.\-]*/[^"'\s\\]+?\.mp4[^"'\s\\]*)""")
-            .findAll(blob).forEach { out.add(it.groupValues[1]) }
-        HtmlUtil.findVideoSources(html).forEach { out.add(it) }
-        return out.map { it.replace("\\u002F", "/") }.filter { it.startsWith("http") }.distinct()
+        Regex("""(https?:[^"'\s]*tiktokcdn[^"'\s]*?\.mp4[^"'\s]*)""")
+            .findAll(blob).forEach {
+                val decoded = HtmlUtil.unescapeJsonOf(it.groupValues[1])
+                if (decoded.startsWith("http")) out.add(decoded)
+            }
+        HtmlUtil.findVideoSources(html).forEach { out.add(HtmlUtil.unescapeJsonOf(it)) }
+        return out.filter { it.startsWith("http") }.distinct()
     }
 
     private fun collectImages(blob: String, html: String): List<String> {
         val out = linkedSetOf<String>()
-        HtmlUtil.jsonField(blob, "imageURL").forEach { if (it.startsWith("http")) out.add(it) }
-        Regex("""(https://p\d+-sign\.tiktokcdn[^"'\s\\]+?\.(?:jpeg|webp|png)[^"'\s\\]*)""")
-            .findAll(blob).forEach { out.add(it.groupValues[1]) }
-        Regex("""(https://[a-z0-9.\-]*tiktokcdn[a-z0-9.\-]*/[^"'\s\\]*obj/tos[^"'\s\\]*)""")
-            .findAll(html).forEach { out.add(it.groupValues[1]) }
+        // TikTok 图文帖：imagePost.images[].imageURL.urlList[]
+        Regex(""""imageURL"\s*:\s*\{[\s\S]{0,800}?"urlList"\s*:\s*\[(.*?)\]""").findAll(blob).forEach { m ->
+            Regex(""""((?:[^"\\]|\\.)*)"""").findAll(m.groupValues[1]).firstOrNull()?.let { u ->
+                val decoded = HtmlUtil.unescapeJsonOf(u.groupValues[1])
+                if (decoded.startsWith("http")) out.add(decoded)
+            }
+        }
+        Regex("""(https?://p\d+-sign\.tiktokcdn[^"'\s]+?\.(?:jpeg|webp|png)[^"'\s]*)""")
+            .findAll(blob).forEach { out.add(HtmlUtil.unescapeJsonOf(it.groupValues[1])) }
+        Regex("""(https?://[a-z0-9.\-]*tiktokcdn[a-z0-9.\-]*/[^"'\s]*obj/tos[^"'\s]*)""")
+            .findAll(html).forEach { out.add(HtmlUtil.unescapeJsonOf(it.groupValues[1])) }
         return out.distinct().take(20)
     }
 }

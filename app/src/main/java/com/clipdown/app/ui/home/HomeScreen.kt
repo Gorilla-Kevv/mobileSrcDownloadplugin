@@ -57,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -97,6 +98,7 @@ import com.clipdown.parser.model.ParseResult
 import com.clipdown.parser.model.Platform
 import com.clipdown.parser.parsers.IgRiskGuard
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -109,7 +111,7 @@ import kotlinx.coroutines.withContext
  */
 @Composable
 fun HomeScreen(
-    autoFocusParse: Boolean = false,
+    autoFocusParseNonce: Int = 0,
     onOpenProfile: () -> Unit = {},
     onOpenDownloads: () -> Unit = {}
 ) {
@@ -123,6 +125,7 @@ fun HomeScreen(
     var selected by remember { mutableStateOf(setOf(0)) }
     var isDuplicateParse by remember { mutableStateOf(false) }
     var loginPlatformPrompt by remember { mutableStateOf<Platform?>(null) }
+    var parseJob by remember { mutableStateOf<Job?>(null) }
 
     var overlayGranted by remember { mutableStateOf(FloatingWindowService.hasPermission(context)) }
     var accessibilityGranted by remember { mutableStateOf(AccessibilityState.isEnabled(context)) }
@@ -146,8 +149,8 @@ fun HomeScreen(
     val lastLink by LinkCenter.last.collectAsStateWithLifecycle()
     val tasks by DownloadController.repository().tasks.collectAsStateWithLifecycle()
 
-    LaunchedEffect(autoFocusParse, lastLink?.url) {
-        if (autoFocusParse) {
+    LaunchedEffect(autoFocusParseNonce, lastLink?.url) {
+        if (autoFocusParseNonce > 0) {
             val link = lastLink ?: return@LaunchedEffect
             input = link.url
             // 分享/VIEW 进来的也可能是主页链接：同样走主页链路，不能塞进单篇解析
@@ -158,22 +161,25 @@ fun HomeScreen(
             }
             val app = context.applicationContext as? ClipDownApp
             val seenSnapshot = app?.settings?.seenLinks?.first() ?: emptySet()
-            // 查重必须在解析前完成，并保留到本轮解析结束；不能沿用上一轮结果。
             val alreadySeen = withContext(Dispatchers.IO) {
                 SeenLinkGuard.isSeen(link.url, seenSnapshot)
             }
 
+            parseJob?.cancel()
             parsing = true
             error = null
-            result = withContext(Dispatchers.IO) { ParserEngine.parseSafe(link.url).getOrNull() }
+            result = null
+            val r = withContext(Dispatchers.IO) { ParserEngine.parseSafe(link.url) }
             parsing = false
-            selected = result?.takeIf { it.isAlbumMultiSelect }?.media?.indices?.toSet() ?: setOf(0)
-            if (result != null) {
+            if (r.isSuccess) {
+                val parsed = r.getOrThrow()
+                result = parsed
+                selected = if (parsed.isAlbumMultiSelect) parsed.media.indices.toSet() else setOf(0)
                 val seenAfter = withContext(Dispatchers.IO) {
-                    val already = SeenLinkGuard.isSeen(link.url, seenSnapshot, canonicalUrl = result?.sourceUrl)
+                    val already = SeenLinkGuard.isSeen(link.url, seenSnapshot, canonicalUrl = parsed.sourceUrl)
                     SeenLinkGuard.markSeen(
                         link.url,
-                        result?.sourceUrl,
+                        parsed.sourceUrl,
                         app?.settings?.let { s -> SeenLinkGuard.SettingsWriter { s.markLinkSeen(it) } }
                     )
                     already
@@ -183,22 +189,22 @@ fun HomeScreen(
                     Toast.makeText(context, "该链接此前已解析过", Toast.LENGTH_SHORT).show()
                 }
             } else {
-                error = "解析失败，可稍后重试或在设置中配置远端解析服务"
+                val e = r.exceptionOrNull()
+                error = (e as? ParseException)?.message
+                    ?: e?.message?.takeIf { it.isNotBlank() }
+                    ?: "解析失败，可稍后重试或在设置中配置远端解析服务"
             }
         }
     }
 
     fun parse(text: String) {
-        // 输入可能是整段分享文案（标题+链接+引导语），先抽出真正的 URL——
-        // 悬浮窗链路在 LinkCenter 里做过这一步，首页此前漏了，导致分享文案整段
-        // 被当 URL 判平台而报"暂不支持该链接"
         val url = UrlUtil.extractFirst(text)
         if (url.isNullOrBlank()) {
             error = "未在输入中找到可识别的链接，请检查粘贴内容"
             return
         }
-        scope.launch {
-            // 博主主页链接走独立页面（主页是集合形态，不能混进单篇解析链路）
+        parseJob?.cancel()
+        parseJob = scope.launch {
             if (withContext(Dispatchers.IO) { ParserEngine.linkKind(url) } == LinkKind.PROFILE) {
                 parsing = true
                 error = null
@@ -457,13 +463,22 @@ fun HomeScreen(
                     onDownload = { indices ->
                         val items = indices.mapNotNull { r.media.getOrNull(it) }
                         if (items.isNotEmpty()) {
-                            DownloadController.enqueueAll(items, r.platform, r.title, r.sourceUrl, r.coverUrl)
-                            context.startService(DownloadService.intent(context, DownloadService.ACTION_RESUME))
-                            Toast.makeText(
-                                context,
-                                "已加入下载队列（${items.size} 项），可在「下载」页面查看",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    DownloadController.enqueueAll(items, r.platform, r.title, r.sourceUrl, r.coverUrl)
+                                }
+                                runCatching {
+                                    ContextCompat.startForegroundService(
+                                        context,
+                                        DownloadService.intent(context, DownloadService.ACTION_RESUME)
+                                    )
+                                }
+                                Toast.makeText(
+                                    context,
+                                    "已加入下载队列（${items.size} 项），可在「下载」页面查看",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         }
                     },
                     onOpenDownloads = onOpenDownloads

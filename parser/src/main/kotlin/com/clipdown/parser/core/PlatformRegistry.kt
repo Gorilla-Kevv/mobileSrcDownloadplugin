@@ -2,6 +2,7 @@ package com.clipdown.parser.core
 
 import com.clipdown.parser.model.Platform
 import com.clipdown.parser.spi.PlatformParser
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * 解析器注册表（可插拔 SPI）。
@@ -11,13 +12,15 @@ import com.clipdown.parser.spi.PlatformParser
  */
 object PlatformRegistry {
 
-    private val parsers = mutableListOf<PlatformParser>()
+    private val parsers = CopyOnWriteArrayList<PlatformParser>()
+    private val writeLock = Any()
 
     fun register(parser: PlatformParser) {
-        synchronized(parsers) {
-            parsers.removeAll { it.id == parser.id }
-            parsers.add(parser)
-            parsers.sortByDescending { if (it.platform == Platform.GENERIC) 0 else 1 }
+        synchronized(writeLock) {
+            val next = parsers.filterNot { it.id == parser.id } + parser
+            val sorted = next.sortedByDescending { if (it.platform == Platform.GENERIC) 0 else 1 }
+            parsers.clear()
+            parsers.addAll(sorted)
         }
     }
 
@@ -35,5 +38,5 @@ object PlatformRegistry {
 
     fun all(): List<PlatformParser> = parsers.toList()
 
-    fun clear() = synchronized(parsers) { parsers.clear() }
+    fun clear() = synchronized(writeLock) { parsers.clear() }
 }

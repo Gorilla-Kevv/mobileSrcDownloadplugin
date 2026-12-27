@@ -19,10 +19,15 @@ import kotlinx.serialization.json.Json
  * 手写可以避免注解处理器带来的构建开销，同时便于精确控制"进度高频写入"这类场景
  * （进度更新走单独的 UPDATE 语句，不做整行替换，减少 IO 放大）。
  */
-class TaskDatabase(context: Context) :
+open class TaskDatabase(context: Context) :
     SQLiteOpenHelper(context, "clipdown_tasks.db", null, DB_VERSION) {
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        runCatching { db.enableWriteAheadLogging() }
+    }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -55,6 +60,7 @@ class TaskDatabase(context: Context) :
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_tasks_source_url ON tasks(source_url)")
         createSeenLinksSchema(db)
     }
 
@@ -66,6 +72,10 @@ class TaskDatabase(context: Context) :
         if (oldVersion < 3) {
             // v3：长期保存已解析链接表与归一化索引
             createSeenLinksSchema(db)
+        }
+        if (oldVersion < 4) {
+            // v4：来源链接索引，避免 isLinkSeen 全表扫描
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_tasks_source_url ON tasks(source_url)")
         }
     }
 
@@ -88,11 +98,73 @@ class TaskDatabase(context: Context) :
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_seen_normalized ON seen_links(normalized_url)")
     }
 
-    fun insert(task: TaskEntity) {
+    open fun insert(task: TaskEntity) {
         writableDatabase.insertWithOnConflict(TABLE, null, task.toCv(json), SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun updateProgress(id: String, downloaded: Long, total: Long, status: DownloadStatus) {
+    open fun insertBatch(list: List<TaskEntity>) {
+        if (list.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            list.forEach { task ->
+                db.insertWithOnConflict(TABLE, null, task.toCv(json), SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * 事务性合并跨端同步任务记录：
+     * - 不存在则插入新行；
+     * - 已存在则仅更新非本地元数据，**完整保留**本机的 local_uri / local_path / audio_url / headers / audio_headers。
+     */
+    open fun mergeSyncedRecords(records: List<TaskEntity>): Int {
+        if (records.isEmpty()) return 0
+        val db = writableDatabase
+        var affected = 0
+        db.beginTransaction()
+        try {
+            for (record in records) {
+                val exists = db.rawQuery("SELECT 1 FROM $TABLE WHERE id = ?", arrayOf(record.id))
+                    .use { it.moveToFirst() }
+                if (!exists) {
+                    val rowId = db.insertWithOnConflict(
+                        TABLE,
+                        null,
+                        record.toCv(json),
+                        SQLiteDatabase.CONFLICT_IGNORE
+                    )
+                    if (rowId != -1L) affected++
+                } else {
+                    val cv = ContentValues().apply {
+                        put("title", record.title)
+                        put("url", record.url)
+                        put("file_name", record.fileName)
+                        put("mime_type", record.mimeType)
+                        put("container", record.container)
+                        put("kind", record.kind.name)
+                        put("platform_id", record.platformId)
+                        put("cover_url", record.coverUrl)
+                        put("source_url", record.sourceUrl)
+                        if (record.totalBytes > 0) put("total_bytes", record.totalBytes)
+                        if (record.downloadedBytes > 0) put("downloaded_bytes", record.downloadedBytes)
+                        put("status", record.status.name)
+                        put("updated_at", record.updatedAt)
+                    }
+                    affected += db.update(TABLE, cv, "id = ?", arrayOf(record.id))
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return affected
+    }
+
+    open fun updateProgress(id: String, downloaded: Long, total: Long, status: DownloadStatus) {
         val cv = ContentValues().apply {
             put("downloaded_bytes", downloaded)
             if (total > 0) put("total_bytes", total)
@@ -109,16 +181,23 @@ class TaskDatabase(context: Context) :
         )
     }
 
-    fun updateStatus(id: String, status: DownloadStatus, error: String? = null) {
+    open fun updateStatus(id: String, status: DownloadStatus, error: String? = null) {
         val cv = ContentValues().apply {
             put("status", status.name)
             put("updated_at", System.currentTimeMillis())
-            if (error != null) put("error_message", error)
+            if (error != null) {
+                put("error_message", error)
+            } else if (status == DownloadStatus.PENDING ||
+                status == DownloadStatus.DOWNLOADING ||
+                status == DownloadStatus.COMPLETED
+            ) {
+                putNull("error_message")
+            }
         }
         writableDatabase.update(TABLE, cv, "id = ?", arrayOf(id))
     }
 
-    fun markCompleted(
+    open fun markCompleted(
         id: String,
         /**
          * 私有目录副本的绝对路径；为 null 表示**成品已存入相册、私有副本已删除**
@@ -142,16 +221,18 @@ class TaskDatabase(context: Context) :
         writableDatabase.update(TABLE, cv, "id = ?", arrayOf(id))
     }
 
-    fun incrementRetry(id: String) {
+    open fun incrementRetry(id: String) {
         writableDatabase.execSQL("UPDATE tasks SET retry_count = retry_count + 1 WHERE id = ?", arrayOf(id))
     }
 
-    fun get(id: String): TaskEntity? =
+    open fun get(id: String): TaskEntity? =
         readableDatabase.query(TABLE, null, "id = ?", arrayOf(id), null, null, null).use { c ->
             if (c.moveToFirst()) c.toTask(json) else null
         }
 
-    fun all(): List<TaskEntity> =
+    open fun getById(id: String): TaskEntity? = get(id)
+
+    open fun all(): List<TaskEntity> =
         readableDatabase.query(TABLE, null, null, null, null, null, "created_at DESC").use { c ->
             buildList {
                 while (c.moveToNext()) add(c.toTask(json))
@@ -159,7 +240,7 @@ class TaskDatabase(context: Context) :
         }
 
     /** 获取当前处于非终态（等待中、下载中、合并处理中）的任务总数 */
-    fun activeCount(): Int =
+    open fun activeCount(): Int =
         readableDatabase.rawQuery(
             "SELECT COUNT(*) FROM tasks WHERE status IN (?,?,?)",
             arrayOf(DownloadStatus.PENDING.name, DownloadStatus.DOWNLOADING.name, DownloadStatus.MERGING.name)
@@ -192,10 +273,11 @@ class TaskDatabase(context: Context) :
     }
 
     /** 启动时调用：把上次进程被杀时残留的进行中任务置为失败，避免 UI 显示"永远在进行" */
-    fun resetOrphans() {
+    open fun resetOrphans() {
         val cv = ContentValues().apply {
             put("status", DownloadStatus.FAILED.name)
             put("error_message", "进程重启，任务已中断")
+            put("updated_at", System.currentTimeMillis())
         }
         writableDatabase.update(
             TABLE, cv, "status IN (?,?,?)",
@@ -203,7 +285,7 @@ class TaskDatabase(context: Context) :
         )
     }
 
-    fun delete(id: String) {
+    open fun delete(id: String) {
         writableDatabase.delete(TABLE, "id = ?", arrayOf(id))
     }
 
@@ -330,7 +412,7 @@ class TaskDatabase(context: Context) :
     companion object {
         private const val TABLE = "tasks"
         private const val SEEN_TABLE = "seen_links"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
     }
 }
 

@@ -6,6 +6,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -38,6 +39,38 @@ class SyncProtocolTest {
         assertEquals(8765, decoded.port)
         assertTrue(decoded.paired)
         assertEquals(2, decoded.loggedInPlatforms.size)
+    }
+
+    @Test
+    fun testSyncPairClaimSerialization() {
+        val req = SyncPairClaimRequest(challenge = "0123456789abcdef")
+        val reqDecoded = json.decodeFromString<SyncPairClaimRequest>(json.encodeToString(req))
+        assertEquals("0123456789abcdef", reqDecoded.challenge)
+
+        val pendingResp = SyncPairClaimResponse(
+            success = false,
+            pending = true,
+            message = "等待手机扫码确认"
+        )
+        val pendingDecoded = json.decodeFromString<SyncPairClaimResponse>(json.encodeToString(pendingResp))
+        assertFalse(pendingDecoded.success)
+        assertTrue(pendingDecoded.pending)
+        assertNull(pendingDecoded.pin)
+
+        val okResp = SyncPairClaimResponse(
+            success = true,
+            pending = false,
+            message = "配对成功",
+            pin = "012345",
+            deviceName = "Pixel 9",
+            appVersion = "1.1.40",
+            port = 8765
+        )
+        val okDecoded = json.decodeFromString<SyncPairClaimResponse>(json.encodeToString(okResp))
+        assertTrue(okDecoded.success)
+        assertFalse(okDecoded.pending)
+        assertEquals("012345", okDecoded.pin)
+        assertEquals(8765, okDecoded.port)
     }
 
     @Test

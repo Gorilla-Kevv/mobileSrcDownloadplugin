@@ -52,7 +52,7 @@ enum class Platform(
         id = "facebook",
         displayName = "Facebook",
         hosts = listOf("facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com", "fb.watch"),
-        shortHosts = listOf("fb.watch", "facebook.com/share"),
+        shortHosts = listOf("fb.watch"),
         pathHints = listOf("/watch", "/reel", "/videos/", "/photo", "/permalink.php", "/share/v/", "/share/r/"),
         loginRequired = true
     ),

@@ -51,7 +51,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,8 +87,14 @@ import com.clipdown.downloader.model.FileAvailabilityChecker
 import com.clipdown.downloader.model.ProgressEvent
 import com.clipdown.downloader.model.TaskEntity
 import com.clipdown.parser.model.MediaItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 /**
  * 下载管理页（现代柔和圆角卡片风格，舍弃生硬直角线框）。
@@ -98,8 +106,9 @@ import java.io.File
  * 4. 内置沉浸式媒体浏览器：无缝调用全屏图片/视频播放器，带循环播放与手势缩放。
  */
 @Composable
-fun DownloadsScreen() {
+fun DownloadsScreen(isCurrentPage: Boolean = true) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val tasks by DownloadController.repository().tasks.collectAsStateWithLifecycle()
     val progressMap = remember { mutableStateMapOf<String, ProgressEvent>() }
     val expandedGroups = remember { mutableStateMapOf<String, Boolean>() }
@@ -112,23 +121,29 @@ fun DownloadsScreen() {
     var taskPendingDelete by remember { mutableStateOf<TaskEntity?>(null) }
     var albumPendingDelete by remember { mutableStateOf<List<TaskEntity>?>(null) }
 
-    LaunchedEffect(Unit) {
-        DownloadController.engine().progress.collect { progressMap[it.taskId] = it }
-    }
-    // 进度每 500ms 落库，这里按 1s 刷新一次列表快照
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(1_000)
-            DownloadController.repository().refresh()
-        }
-    }
-
     val rows = remember(tasks) { buildRows(tasks) }
     val activeCount = remember(tasks) { tasks.count { it.status.isActive } }
     val doneCount = remember(tasks) { tasks.count { it.status == DownloadStatus.COMPLETED } }
     val failedCount = remember(tasks) { tasks.count { it.status == DownloadStatus.FAILED } }
     val totalBytes = remember(tasks) {
         tasks.filter { it.status == DownloadStatus.COMPLETED }.sumOf { it.totalBytes }
+    }
+
+    LaunchedEffect(Unit) {
+        DownloadController.engine().progress.collect { progressMap[it.taskId] = it }
+    }
+    // 仅在下载页可见且存在进行中任务时按 1s 刷新；切走或空闲时立即停止轮询
+    LaunchedEffect(isCurrentPage) {
+        if (isCurrentPage) {
+            withContext(Dispatchers.IO) { DownloadController.repository().refresh() }
+        }
+    }
+    LaunchedEffect(isCurrentPage, activeCount) {
+        if (!isCurrentPage || activeCount <= 0) return@LaunchedEffect
+        while (true) {
+            delay(1_000)
+            withContext(Dispatchers.IO) { DownloadController.repository().refresh() }
+        }
     }
 
     LazyColumn(
@@ -181,20 +196,21 @@ fun DownloadsScreen() {
                     progressMap = progressMap,
                     onToggleExpand = { expandedGroups[row.key] = !(expandedGroups[row.key] ?: false) },
                     onPreviewAlbum = { initialTask ->
-                        // 阶段 84：只把「文件仍可读」的条目放进浏览器。
-                        // 文件被移走/隐藏的条目保留在列表里可见，但点不进预览——
-                        // 否则会打开一个永远加载不出来的黑屏。
-                        val playable = row.tasks.filter {
-                            it.status == DownloadStatus.COMPLETED &&
-                                FileAvailabilityChecker.check(
-                                    context, it.localUri, it.localPath
-                                ).isPlayable
-                        }
-                        if (playable.isNotEmpty()) {
-                            previewTasks = playable
-                            previewInitialIndex = if (initialTask != null) {
-                                playable.indexOf(initialTask).coerceAtLeast(0)
-                            } else 0
+                        scope.launch {
+                            val playable = withContext(Dispatchers.IO) {
+                                row.tasks.filter {
+                                    it.status == DownloadStatus.COMPLETED &&
+                                        FileAvailabilityChecker.check(
+                                            context, it.localUri, it.localPath
+                                        ).isPlayable
+                                }
+                            }
+                            if (playable.isNotEmpty()) {
+                                previewTasks = playable
+                                previewInitialIndex = if (initialTask != null) {
+                                    playable.indexOf(initialTask).coerceAtLeast(0)
+                                } else 0
+                            }
                         }
                     },
                     onOpenSource = { openSource(context, row.tasks.first()) },
@@ -238,9 +254,12 @@ fun DownloadsScreen() {
                 TextButton(
                     shape = RoundedCornerShape(AppTheme.radius.control),
                     onClick = {
-                        DownloadController.repository().delete(task.id)
-                        Toast.makeText(context, "已删除本地文件与记录", Toast.LENGTH_SHORT).show()
+                        val target = task
                         taskPendingDelete = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) { DownloadController.repository().delete(target.id) }
+                            Toast.makeText(context, "已删除本地文件与记录", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 ) {
                     Text("删除文件", color = MaterialTheme.colorScheme.error)
@@ -270,9 +289,14 @@ fun DownloadsScreen() {
                 TextButton(
                     shape = RoundedCornerShape(AppTheme.radius.control),
                     onClick = {
-                        tasksToDelete.forEach { DownloadController.repository().delete(it.id) }
-                        Toast.makeText(context, "已删除全部 ${tasksToDelete.size} 个本地文件与记录", Toast.LENGTH_SHORT).show()
+                        val batch = tasksToDelete
                         albumPendingDelete = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                batch.forEach { DownloadController.repository().delete(it.id) }
+                            }
+                            Toast.makeText(context, "已删除全部 ${batch.size} 个本地文件与记录", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 ) {
                     Text("全部删除", color = MaterialTheme.colorScheme.error)
@@ -293,7 +317,6 @@ fun DownloadsScreen() {
             initialIndex = previewInitialIndex,
             onDismiss = { previewTasks = null },
             onDeleteTask = { taskToDelete ->
-                DownloadController.repository().delete(taskToDelete.id)
                 val remaining = pTasks.filter { it.id != taskToDelete.id }
                 if (remaining.isEmpty()) {
                     previewTasks = null
@@ -301,7 +324,10 @@ fun DownloadsScreen() {
                     previewTasks = remaining
                     previewInitialIndex = previewInitialIndex.coerceIn(0, remaining.size - 1)
                 }
-                Toast.makeText(context, "已删除文件及记录", Toast.LENGTH_SHORT).show()
+                scope.launch {
+                    withContext(Dispatchers.IO) { DownloadController.repository().delete(taskToDelete.id) }
+                    Toast.makeText(context, "已删除文件及记录", Toast.LENGTH_SHORT).show()
+                }
             }
         )
     }
@@ -363,11 +389,19 @@ private fun TaskRow(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    // 阶段 84：能否预览不再只看 status，而是**实际探测文件是否还在**。
-    // 用户把相册里的文件隐藏/移走后，记录仍然保留可看，但点不进预览。
-    val availability = remember(task.id, task.localUri, task.localPath, task.updatedAt) {
-        if (task.status == DownloadStatus.COMPLETED) {
-            FileAvailabilityChecker.check(context, task.localUri, task.localPath)
+    // 阶段 84：能否预览实际探测文件是否还在，放到 IO 线程避免阻塞主线程组合。
+    val availability by produceState<FileAvailability>(
+        initialValue = if (task.status == DownloadStatus.COMPLETED) FileAvailability.Available else FileAvailability.Unknown,
+        task.id,
+        task.localUri,
+        task.localPath,
+        task.status,
+        task.updatedAt
+    ) {
+        value = if (task.status == DownloadStatus.COMPLETED) {
+            withContext(Dispatchers.IO) {
+                FileAvailabilityChecker.check(context, task.localUri, task.localPath)
+            }
         } else {
             FileAvailability.Unknown
         }
@@ -399,16 +433,22 @@ private fun TaskRow(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
                     modifier = Modifier.size(if (compact) 22.dp else 26.dp)
                 )
-                // 缩略图：文件还在时优先本地首帧；已丢失时回落到网络封面（coverUrl），
-                // 这样历史记录里仍然「看得见是哪一条」，但点不开内容。
-                val thumbModel = resolveThumbModel(task)
-                if (thumbModel != null) {
+                // 缩略图：文件还在时优先本地首帧，加载失败或文件丢失时自动回落到网络封面（单一模型，不传 List）
+                val primaryThumb = resolveThumbModel(task, preferLocal = !isLost)
+                var fallbackToCover by remember(task.id, primaryThumb) { mutableStateOf(false) }
+                val activeThumb = if (fallbackToCover) task.coverUrl else primaryThumb
+                if (activeThumb != null) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(thumbModel)
+                            .data(activeThumb)
                             .videoFrameMillis(1000)
                             .crossfade(true)
                             .build(),
+                        onError = {
+                            if (!fallbackToCover && !task.coverUrl.isNullOrBlank() && activeThumb != task.coverUrl) {
+                                fallbackToCover = true
+                            }
+                        },
                         contentDescription = task.title,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
@@ -596,10 +636,11 @@ private fun AlbumGroupCard(
             verticalAlignment = Alignment.CenterVertically,
             modifier = if (done > 0) Modifier.clickable { onPreviewAlbum(null) } else Modifier
         ) {
-            // 图集封面（优先使用首个已完成作品，圆角 + 角标）
-            val firstCoverModel = resolveThumbModel(
-                tasks.firstOrNull { it.status == DownloadStatus.COMPLETED } ?: tasks.first()
-            )
+            // 图集封面（优先使用首个已完成作品，圆角 + 角标；加载失败自动回落到 coverUrl）
+            val coverTask = tasks.firstOrNull { it.status == DownloadStatus.COMPLETED } ?: tasks.first()
+            val firstCoverModel = resolveThumbModel(coverTask)
+            var albumCoverFallback by remember(coverTask.id, firstCoverModel) { mutableStateOf(false) }
+            val activeAlbumCover = if (albumCoverFallback) coverTask.coverUrl else firstCoverModel
             Box(
                 modifier = Modifier
                     .size(60.dp)
@@ -613,13 +654,18 @@ private fun AlbumGroupCard(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
                     modifier = Modifier.size(26.dp)
                 )
-                if (firstCoverModel != null) {
+                if (activeAlbumCover != null) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(firstCoverModel)
+                            .data(activeAlbumCover)
                             .videoFrameMillis(1000)
                             .crossfade(true)
                             .build(),
+                        onError = {
+                            if (!albumCoverFallback && !coverTask.coverUrl.isNullOrBlank() && activeAlbumCover != coverTask.coverUrl) {
+                                albumCoverFallback = true
+                            }
+                        },
                         contentDescription = null,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
@@ -714,13 +760,20 @@ private fun AlbumGroupCard(
                             modifier = Modifier.size(20.dp)
                         )
                         val model = resolveThumbModel(t)
-                        if (model != null) {
+                        var itemFallback by remember(t.id, model) { mutableStateOf(false) }
+                        val activeModel = if (itemFallback) t.coverUrl else model
+                        if (activeModel != null) {
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
-                                    .data(model)
+                                    .data(activeModel)
                                     .videoFrameMillis(1000)
                                     .crossfade(true)
                                     .build(),
+                                onError = {
+                                    if (!itemFallback && !t.coverUrl.isNullOrBlank() && activeModel != t.coverUrl) {
+                                        itemFallback = true
+                                    }
+                                },
                                 contentDescription = null,
                                 modifier = Modifier.fillMaxSize(),
                                 contentScale = ContentScale.Crop
@@ -996,32 +1049,22 @@ private fun formatSpeed(bytesPerSec: Long): String {
 }
 
 /**
- * 缩略图数据源。
- *
- * 阶段 84 修正：旧实现只要 `localUri` 非空就返回它，可文件被隐藏/移走后
- * 这个 Uri 已经打不开，Coil 会一直转圈而不回落到封面。
- * 现在先做一次存在性探测，失效时直接退到网络封面 `coverUrl`，
- * 保证「历史记录里仍能看见是哪一条」。
+ * 缩略图数据源（返回单一 Coil 可识别模型：File / Uri 字符串 / coverUrl，绝不传 List）。
  */
-private fun resolveThumbModel(task: TaskEntity): Any? {
-    // 1. 私有目录副本还在 → 最可靠，直接读文件（视频可解首帧）
-    task.localPath?.let {
-        val f = File(it)
-        if (f.exists() && f.length() > 0) return f
-    }
-    // 2. 相册 Uri：用户可能已把文件隐藏/移走，此时 Coil 会失败。
-    //    把 coverUrl 作为 secondary 兜底，保证历史记录里仍能看到是哪一条。
-    val cover = task.coverUrl
-    task.localUri?.let { uriStr ->
-        if (uriStr.isNotBlank()) {
-            return if (cover.isNullOrBlank()) uriStr else listOf(uriStr, cover)
+private fun resolveThumbModel(task: TaskEntity, preferLocal: Boolean = true): Any? {
+    if (preferLocal) {
+        task.localPath?.takeIf { it.isNotBlank() }?.let { path ->
+            return File(path)
+        }
+        task.localUri?.takeIf { it.isNotBlank() }?.let { uriStr ->
+            return uriStr
         }
     }
-    // 3. 都没有 → 网络封面
-    return cover
+    return task.coverUrl
 }
 
-/** 下载记录时间显示：任务完成/更新时间 */
-private val timeFmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+/** 线程安全的下载记录时间格式化（minSdk 26 原生支持 java.time） */
+private val timeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
-private fun fmtTime(millis: Long): String = timeFmt.format(java.util.Date(millis))
+private fun fmtTime(millis: Long): String =
+    Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(timeFormatter)

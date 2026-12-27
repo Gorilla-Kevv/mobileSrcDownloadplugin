@@ -1,5 +1,8 @@
 package com.clipdown.app.ui.components
 
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -40,8 +44,10 @@ fun SyncPairingDialog(
     isRunning: Boolean,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val address = ip?.takeIf { it.isNotBlank() }?.let { "http://$it:$port" } ?: "未获取到局域网地址"
+    val validIp = ip?.takeIf { it.isNotBlank() }
+    val address = validIp?.let { "http://$it:$port" } ?: "未获取到局域网地址"
     val cardShape = RoundedCornerShape(AppTheme.radius.card)
     val controlShape = RoundedCornerShape(AppTheme.radius.control)
 
@@ -56,29 +62,39 @@ fun SyncPairingDialog(
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("连接电脑", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = DarkTextPrimary)
-                        Text("手机只负责扫码，不需要显示二维码", style = MaterialTheme.typography.labelSmall, color = DarkTextSecondary)
+                        Text("手机扫码授权即可自动配对，无需手输 PIN", style = MaterialTheme.typography.labelSmall, color = DarkTextSecondary)
                     }
                     Spacer(Modifier.width(AppTheme.spacing.sm))
                     StatusPill(text = if (isRunning) "可被发现" else "服务未启动", tone = if (isRunning) Tone.Success else Tone.Danger)
                 }
                 VSpace(AppTheme.spacing.md)
-                Text("1. 电脑扩展：设置中心 → 手机连接", style = MaterialTheme.typography.bodyMedium, color = DarkTextPrimary)
+                Text("1. 电脑扩展：设置中心 → 点击「显示二维码，手机扫」", style = MaterialTheme.typography.bodyMedium, color = DarkTextPrimary)
                 VSpace(AppTheme.spacing.xs)
-                Text("2. 电脑先发现手机，再点「显示二维码」", style = MaterialTheme.typography.bodyMedium, color = DarkTextPrimary)
+                Text("2. 手机点击「连接电脑 · 扫描电脑二维码」扫描电脑上的二维码", style = MaterialTheme.typography.bodyMedium, color = DarkTextPrimary)
                 VSpace(AppTheme.spacing.xs)
-                Text("3. 手机点「扫描电脑二维码」完成确认", style = MaterialTheme.typography.bodyMedium, color = DarkTextPrimary)
+                Text("3. 扫码授权后，电脑会自动发现本机并完成配对连接", style = MaterialTheme.typography.bodyMedium, color = DarkTextPrimary)
                 VSpace(AppTheme.spacing.md)
-                Column(modifier = Modifier.fillMaxWidth().clip(controlShape).padding(AppTheme.spacing.md)) {
-                    Text("本机连接信息（供电脑发现或手动填写）", style = MaterialTheme.typography.labelSmall, color = DarkTextSecondary)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(controlShape)
+                        .background(DarkSurface)
+                        .padding(AppTheme.spacing.md)
+                ) {
+                    Text("手动连接备用信息（若自动发现受阻时使用）", style = MaterialTheme.typography.labelSmall, color = DarkTextSecondary)
                     Text(address, fontFamily = FontFamily.Monospace, color = DarkTextPrimary, style = MaterialTheme.typography.bodyMedium)
                     Text("PIN：$pin", fontFamily = FontFamily.Monospace, color = DarkTextPrimary, style = MaterialTheme.typography.titleMedium)
                 }
                 VSpace(AppTheme.spacing.sm)
-                Text("电脑与手机需在同一局域网；扫码确认后，电脑会主动连接本机服务。", style = MaterialTheme.typography.labelSmall, color = DarkTextSecondary)
+                Text("电脑与手机需在同一 Wi-Fi 局域网；扫码授权仅 5 分钟内有效且单次使用。", style = MaterialTheme.typography.labelSmall, color = DarkTextSecondary)
                 VSpace(AppTheme.spacing.md)
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     OutlinedButton(
-                        onClick = { clipboard.setText(AnnotatedString("ClipDown 手机地址：$address\nPIN：$pin")) },
+                        enabled = validIp != null,
+                        onClick = {
+                            clipboard.setText(AnnotatedString("ClipDown 手机地址：$address\nPIN：$pin"))
+                            Toast.makeText(context, "已复制手机连接信息", Toast.LENGTH_SHORT).show()
+                        },
                         shape = controlShape
                     ) { Text("复制手动连接信息") }
                     Spacer(Modifier.width(AppTheme.spacing.sm))

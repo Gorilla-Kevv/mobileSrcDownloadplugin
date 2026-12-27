@@ -26,19 +26,13 @@ class XiaohongshuProfileParser : ProfileParser {
     override val platform: Platform = Platform.XIAOHONGSHU
     override val id: String = "xhs-profile-v1"
 
-    /**
-     * 单次解析的笔记上限。翻页时按页数放大——若固定上限，第二轮抓到的
-     * 新数据会被前几轮的已知项挤掉（实测 92 篇后再翻页恒为"没有更多了"）。
-     */
-    private var maxPosts = 120
-
     override fun parseProfile(
         url: String,
         handle: String,
         ctx: ParseContext,
         pages: Int
     ): ProfileResult {
-        maxPosts = (pages * 60).coerceIn(120, 360)
+        val maxPosts = (pages * 60).coerceIn(120, 360)
         val attempts = mutableListOf<Pair<String, String?>>()
         // 1) 桌面 UA（主页 SSR 的必需条件）
         attempts += "desktop" to fetch(url, ctx, desktop = true)
@@ -79,31 +73,31 @@ class XiaohongshuProfileParser : ProfileParser {
             }
 
         val profileWindow = windowAround(state, "\"userPageData\"", before = 200, after = 4000) ?: state
-        var posts = extractNoteCards(state)
+        var posts = extractNoteCards(state, maxPosts)
         ctx.log(
             id,
             "主页解析：via=$via handle=$handle 首屏笔记=${posts.size} " +
                 "state=${state.length} userPageData=${state.contains("userPageData")}"
         )
 
-        // 加载更多：SSR 只给首屏一页，分页接口需要 x-s 签名无法重放，
-        // 因此让页面自己的 JS 在 WebView 里滚动触发无限滚动，并回收它拿到的接口响应。
-        // 必须桌面 UA：移动端 Web 的卡片 DOM（reds-note-card）里没有笔记 ID 与链接，提取不到。
+        var addedOnPagination = -1
         if (pages > 1) {
             // 一页做 3 轮「回顶→滚底」扫动（单方向滚到底会钉住，哨兵不再触发下一页）
             val raw = runCatching { ctx.webFetcherScroll?.invoke(url, (pages - 1) * 3, true) }.getOrNull()
             if (!raw.isNullOrBlank()) {
                 val sep = raw.indexOf(PAGES_SEP)
                 val dom = if (sep >= 0) raw.substring(0, sep) else raw
-                val fromApi = if (sep >= 0) extractFromApiPages(raw.substring(sep + PAGES_SEP.length), ctx) else emptyList()
+                val fromApi = if (sep >= 0) extractFromApiPages(raw.substring(sep + PAGES_SEP.length), ctx, maxPosts) else emptyList()
                 val known = posts.map { it.id }.toSet()
                 val added = fromApi.filter { it.id !in known }.ifEmpty {
                     // 接口 JSON 拿不到时退回渲染 DOM（桌面版卡片是 <a href="/explore/<id>">）
-                    extractFromDom(dom).filter { it.id !in known }
+                    extractFromDom(dom, maxPosts).filter { it.id !in known }
                 }
+                addedOnPagination = added.size
                 ctx.log(id, "加载更多：接口=${fromApi.size} 新增=${added.size}")
                 posts = posts + added
             } else {
+                addedOnPagination = 0
                 ctx.log(id, "加载更多：滚动抓取不可用（笔记本=${posts.size}）")
             }
         }
@@ -113,6 +107,12 @@ class XiaohongshuProfileParser : ProfileParser {
                 "未能从主页中提取到笔记列表（可能需要登录态，或该账号没有公开笔记）",
                 platform
             )
+        }
+
+        val hasMore = if (pages > 1) {
+            addedOnPagination > 0 && posts.size < maxPosts
+        } else {
+            posts.size >= PAGE_SIZE
         }
 
         return ProfileResult(
@@ -127,8 +127,8 @@ class XiaohongshuProfileParser : ProfileParser {
                 ?.takeIf { it.isNotBlank() && it != "还没有简介" },
             stats = extractStats(profileWindow),
             posts = posts,
-            hasMore = posts.size >= PAGE_SIZE,
-            warning = if (posts.size >= PAGE_SIZE) "已加载 ${posts.size} 篇，可点下方「加载更多」继续" else null
+            hasMore = hasMore,
+            warning = if (hasMore) "已加载 ${posts.size} 篇，可点下方「加载更多」继续" else null
         )
     }
 
@@ -138,7 +138,7 @@ class XiaohongshuProfileParser : ProfileParser {
      * 渲染后的卡片是 `<a href="/explore/<id>?xsec_token=...">`，封面在其中的 `<img>`，
      * 标题是卡片里的文本节点；`xsec_token` 直接从 href 里取（点开/下载单篇必需）。
      */
-    private fun extractFromDom(html: String): List<ProfilePost> {
+    private fun extractFromDom(html: String, maxPosts: Int): List<ProfilePost> {
         val out = LinkedHashMap<String, ProfilePost>()
         val card = Regex(
             """<a\s[^>]*href\s*=\s*["'](?:https?://[^"']*?)?/(?:explore|discovery/item)/([0-9a-zA-Z]+)([^"']*)["'][^>]*>([\s\S]{0,2000}?)</a>""",
@@ -174,16 +174,16 @@ class XiaohongshuProfileParser : ProfileParser {
      * （内部 JSON 引号被转义）。实测虚拟列表在无窗口 WebView 里拿到数据也不渲染新卡片，
      * DOM 提不到，但这些响应里就是完整分页数据（note_id/display_title/cover/xsec_token…）。
      */
-    private fun extractFromApiPages(input: String, ctx: ParseContext): List<ProfilePost> {
+    private fun extractFromApiPages(input: String, ctx: ParseContext, maxPosts: Int): List<ProfilePost> {
         // 回传串可能套了多层编码（JS 侧两层 JSON.stringify + evaluateJavascript 解码 +
         // 历史上还有经 DOM 序列化变成 &quot; 的形态）——逐层解码直到能切出笔记对象
         var text = HtmlUtil.unescapeHtmlOf(input)
-        var posts = scanPages(text)
+        var posts = scanPages(text, maxPosts)
         var guard = 0
         while (posts.isEmpty() && guard++ < 4) {
             val next = stripOneLayer(text) ?: break
             text = HtmlUtil.unescapeHtmlOf(next)
-            posts = scanPages(text)
+            posts = scanPages(text, maxPosts)
         }
         ctx.log(id, "分页解码：层数=$guard 长度=${text.length} 笔记=${posts.size}")
         return posts
@@ -223,25 +223,28 @@ class XiaohongshuProfileParser : ProfileParser {
         return null
     }
 
-    /** 扫描分页响应数组：每页是「JSON 字符串」形态，锚点兼容 `{"` 与 `{\"` 两种转义层 */
-    private fun scanPages(pagesJson: String): List<ProfilePost> {
+    /** 扫描分页响应数组：每页支持「未转义 JSON 对象 `{"`」与「转义 JSON 字符串 `{\"`」两种形态 */
+    private fun scanPages(pagesJson: String, maxPosts: Int): List<ProfilePost> {
         val out = LinkedHashMap<String, ProfilePost>()
         var from = 0
         while (out.size < maxPosts) {
             val plain = pagesJson.indexOf("{\"", from)
             val escaped = pagesJson.indexOf("{\\\"", from)
+            val isEscaped: Boolean
             val open = when {
                 plain < 0 && escaped < 0 -> break
-                plain < 0 -> escaped
-                escaped < 0 -> plain
-                else -> minOf(plain, escaped)
+                plain < 0 -> { isEscaped = true; escaped }
+                escaped < 0 -> { isEscaped = false; plain }
+                escaped < plain -> { isEscaped = true; escaped }
+                else -> { isEscaped = false; plain }
             }
-            val end = matchQuote(pagesJson, open) ?: break
+            val end = if (isEscaped) matchQuote(pagesJson, open) else matchBrace(pagesJson, open)
+            if (end == null) break
             val page = pagesJson.substring(open, end + 1)
             from = end + 1
 
-            // 页内层是转义 JSON：先还原，再按对象切 notes
-            val body = HtmlUtil.unescapeJsonOf(page)
+            // 转义 JSON 字符串先还原，再按对象切 notes；未转义 JSON 对象直接解析
+            val body = if (isEscaped) HtmlUtil.unescapeJsonOf(page) else page
             val notes = arraySliceAfter(body, "\"notes\"")
             for (obj in jsonObjects(notes)) {
                 val noteId = HtmlUtil.jsonField(obj, "note_id").firstOrNull()?.takeIf { it.isNotBlank() }
@@ -289,14 +292,17 @@ class XiaohongshuProfileParser : ProfileParser {
         }
     }
 
-    /** 按 UA 直连取页面；失败返回 null（由调用方决定是否降级） */
+    /** 按 UA 直连取页面；非 2xx 或失败返回 null（由调用方决定是否降级） */
     private fun fetch(url: String, ctx: ParseContext, desktop: Boolean): String? {
         val headers = ctx.headersFor(platform, desktop = desktop) + mapOf(
             "Referer" to "https://www.xiaohongshu.com/",
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language" to "zh-CN,zh;q=0.9,en;q=0.8"
         )
-        return runCatching { ctx.http.get(url, headers) }.getOrNull()?.body
+        return runCatching { ctx.http.get(url, headers) }
+            .getOrNull()
+            ?.takeIf { it.isSuccessful }
+            ?.body
     }
 
     /**
@@ -306,7 +312,7 @@ class XiaohongshuProfileParser : ProfileParser {
      * 关键字段都在 `noteCard` 内部（`noteId`/`displayTitle`/`cover`/`xsecToken`/`type`），
      * 所以直接按 `"noteCard":` 定位并用括号配对切块即可，无需依赖外层结构。
      */
-    private fun extractNoteCards(state: String): List<ProfilePost> {
+    private fun extractNoteCards(state: String, maxPosts: Int): List<ProfilePost> {
         val out = LinkedHashMap<String, ProfilePost>()
         var from = 0
         while (out.size < maxPosts) {

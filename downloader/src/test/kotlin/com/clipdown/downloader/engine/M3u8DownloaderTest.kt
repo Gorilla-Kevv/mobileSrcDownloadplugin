@@ -130,7 +130,7 @@ class M3u8DownloaderTest {
     }
 
     @Test
-    fun decrypt_keyUnavailable_fallsBackToRaw() {
+    fun decrypt_keyUnavailable_throwsDownloadHttpException() {
         val raw = ByteArray(32) { 7 }
         val segment = M3u8Segment(
             uri = "http://127.0.0.1:1/seg0.ts",
@@ -139,7 +139,55 @@ class M3u8DownloaderTest {
         )
         TestHttpServer { TestResponse(code = 404) }.use { server ->
             val resolved = segment.copy(key = segment.key!!.copy(uri = server.url("/missing-key.bin")))
-            assertArrayEquals(raw, downloader().decrypt(raw, resolved, emptyMap(), 0))
+            val ex = runCatching { downloader().decrypt(raw, resolved, emptyMap(), 0) }.exceptionOrNull()
+            assertTrue("密钥下载失败必须抛出 DownloadHttpException，不能静默输出密文: $ex", ex is DownloadHttpException)
+        }
+    }
+
+    @Test
+    fun download_honorsMediaSequenceAndExtXMap() = runBlocking {
+        val key = ByteArray(16) { (it + 3).toByte() }
+        val initBytes = byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+        val plain0 = ByteArray(32) { 5 }
+        val plain1 = ByteArray(32) { 6 }
+        val enc0 = aesEncrypt(plain0, key, downloader().sequenceIv(10))
+        val enc1 = aesEncrypt(plain1, key, downloader().sequenceIv(11))
+        val playlist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:4
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXT-X-MAP:URI="/init.mp4"
+            #EXT-X-KEY:METHOD=AES-128,URI="/key.bin"
+            #EXTINF:3.0,
+            /seg0.m4s
+            #EXTINF:3.0,
+            /seg1.m4s
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        var keyFetches = 0
+        TestHttpServer { path ->
+            when (path) {
+                "/media.m3u8" -> TestResponse(body = playlist.toByteArray())
+                "/init.mp4" -> TestResponse(body = initBytes)
+                "/key.bin" -> { keyFetches++; TestResponse(body = key) }
+                "/seg0.m4s" -> TestResponse(body = enc0)
+                "/seg1.m4s" -> TestResponse(body = enc1)
+                else -> TestResponse(code = 404)
+            }
+        }.use { server ->
+            val out = File(dir, "fmp4.mp4")
+            val ok = downloader().download(
+                playlistUrl = server.url("/media.m3u8"),
+                headers = emptyMap(),
+                workDir = File(dir, "work_fmp4"),
+                output = out,
+                state = HttpFileDownloader.State()
+            )
+            assertTrue(ok)
+            assertArrayEquals(initBytes + plain0 + plain1, out.readBytes())
+            assertTrue("密钥应缓存复用，不应对每个分片重复下载: $keyFetches", keyFetches <= 2)
         }
     }
 

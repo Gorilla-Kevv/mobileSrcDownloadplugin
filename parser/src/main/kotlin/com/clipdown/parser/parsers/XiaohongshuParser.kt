@@ -190,6 +190,7 @@ class XiaohongshuParser : PlatformParser {
                     val totalImages = items.size
                     items.forEachIndexed { i, it ->
                         // 1. 无水印原图
+                        val ext = guessExt(it.imageUrl)
                         add(
                             MediaItem(
                                 id = "xhs-i-${it.imageUrl.hashCode().toString(16)}",
@@ -197,8 +198,8 @@ class XiaohongshuParser : PlatformParser {
                                 kind = MediaKind.IMAGE,
                                 quality = if (totalImages == 1) "原图" else "原图 ${i + 1}",
                                 rank = 90 - i,
-                                container = guessExt(it.imageUrl),
-                                mimeType = "image/*",
+                                container = ext,
+                                mimeType = mimeForImageExt(ext),
                                 headers = mediaHeaders,
                                 fileNameHint = if (totalImages == 1) title else title?.let { t -> "${t}_${i + 1}" }
                             )
@@ -222,6 +223,7 @@ class XiaohongshuParser : PlatformParser {
                     }
                 } else if (fallbackImages.isNotEmpty()) {
                     fallbackImages.forEachIndexed { i, u ->
+                        val ext = guessExt(u)
                         add(
                             MediaItem(
                                 id = "xhs-i-${u.hashCode().toString(16)}",
@@ -229,8 +231,8 @@ class XiaohongshuParser : PlatformParser {
                                 kind = MediaKind.IMAGE,
                                 quality = "原图 ${i + 1}",
                                 rank = 90 - i,
-                                container = guessExt(u),
-                                mimeType = "image/*",
+                                container = ext,
+                                mimeType = mimeForImageExt(ext),
                                 headers = mediaHeaders,
                                 fileNameHint = title?.let { "${it}_${i + 1}" }
                             )
@@ -346,22 +348,13 @@ class XiaohongshuParser : PlatformParser {
         return blob.substring(start, end)
     }
 
-    /** 取 `imageList` 数组的文本切片（括号配对），避免 jsonField("url") 命中页面其它 url */
+    /** 取 `imageList` 数组的文本切片（字符串感知括号配对），避免 jsonField("url") 命中页面其它 url */
     private fun imageListSlice(text: String): String? {
         val m = Regex(""""imageList"\s*:\s*\[""").find(text) ?: return null
         val open = text.indexOf('[', m.range.first)
         if (open < 0) return null
-        var depth = 0
-        for (p in open until text.length) {
-            when (text[p]) {
-                '[' -> depth++
-                ']' -> {
-                    depth--
-                    if (depth == 0) return text.substring(open, p + 1)
-                }
-            }
-        }
-        return null
+        val end = matchingContainer(text, open, '[', ']') ?: return null
+        return text.substring(open, end + 1)
     }
 
     /** 作者：优先取 `"user":{...}` 作用域内的 nickName——页面里 `atUserList` 的 @提及 排在更前面，全页取首个会拿到被提及的人 */
@@ -424,6 +417,13 @@ class XiaohongshuParser : PlatformParser {
 
     private fun guessExt(u: String): String =
         u.substringBefore('?').substringAfterLast('.', "jpg").takeIf { it.length in 3..4 } ?: "jpg"
+
+    private fun mimeForImageExt(ext: String): String = when (ext.lowercase()) {
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        else -> "image/jpeg"
+    }
 
     /**
      * WAF 预热：阿里云 WAF 对"无 acw_tc 的新客户端"（OkHttp 指纹）会 302 到风控页。

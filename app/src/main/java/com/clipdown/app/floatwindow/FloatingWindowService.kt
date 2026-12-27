@@ -65,11 +65,16 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.savedstate.SavedStateRegistryOwner
+import com.clipdown.app.ClipDownApp
 import com.clipdown.app.clip.ClipGateActivity
 import com.clipdown.app.clip.ClipboardIntent
 import com.clipdown.app.clip.DedupeWindows
+import com.clipdown.app.clip.DetectedLink
 import com.clipdown.app.clip.LinkCenter
 import com.clipdown.app.clip.SeenLinkGuard
 import com.clipdown.app.data.SettingsRepository
@@ -88,6 +93,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -196,6 +202,7 @@ class FloatingWindowService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         startForegroundCompat()
         addBubble()
@@ -208,6 +215,21 @@ class FloatingWindowService : Service() {
         }
         scope.launch {
             settings.wifiOnly.collect { wifiOnlyEnabled = it }
+        }
+        // 恢复 DataStore 中持久化的悬浮球坐标（服务首次启动时内存 lastPosition 为 -1）
+        scope.launch {
+            if (lastPosition.first == -1 && lastPosition.second == -1) {
+                val saved = runCatching { settings.bubblePosition() }.getOrDefault(-1 to -1)
+                if (saved.first != -1 && saved.second != -1) {
+                    val layout = BubbleLayout(resources)
+                    val clampedX = layout.clampX(saved.first)
+                    val clampedY = saved.second.coerceIn(0, (layout.screenHeightPx - layout.shellSizePx).coerceAtLeast(0))
+                    lastPosition = clampedX to clampedY
+                    bubblePos = lastPosition
+                    bubbleParams?.x = clampedX
+                    syncBubbleWindow(uiState.value)
+                }
+            }
         }
     }
 
@@ -236,6 +258,7 @@ class FloatingWindowService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         dismissJob?.cancel()
         parseJob?.cancel()
         downloadJob?.cancel()
@@ -244,6 +267,8 @@ class FloatingWindowService : Service() {
         singleTapJob?.cancel()
         longPressJob?.cancel()
         autoParseJobs.forEach { it.cancel() }
+        autoParseJobs.clear()
+        scope.cancel()
         removePopup()
         removeBubble()
         super.onDestroy()
@@ -348,10 +373,12 @@ class FloatingWindowService : Service() {
                     delay(LONG_PRESS_MS)
                     if (moved) return@launch
                     longPressed = true
-                    startActivity(
-                        Intent(this@FloatingWindowService, com.clipdown.app.ui.MainActivity::class.java)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    )
+                    runCatching {
+                        startActivity(
+                            Intent(this@FloatingWindowService, com.clipdown.app.ui.MainActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        )
+                    }
                 }
                 return@setOnTouchListener true
             }
@@ -407,8 +434,14 @@ class FloatingWindowService : Service() {
             true
         }
 
-        runCatching { wm.addView(composeView, params) }
-        bubbleView = composeView
+        val added = runCatching { wm.addView(composeView, params) }.isSuccess
+        if (added) {
+            bubbleView = composeView
+        } else {
+            lifecycleOwner.detach()
+            bubbleLifecycle = null
+            bubbleParams = null
+        }
     }
 
     /**
@@ -482,18 +515,29 @@ class FloatingWindowService : Service() {
         refreshPanel()
     }
 
-    /** 点已完成行：查任务库拿 localUri，打开文件 */
+    /** 点已完成行：查任务库拿可授权 Uri，打开文件（服务上下文必须带 FLAG_ACTIVITY_NEW_TASK） */
     private fun openTaskFile(taskId: String) {
         scope.launch {
             val task = withContext(Dispatchers.IO) {
                 runCatching { DownloadController.repository().get(taskId) }.getOrNull()
-            }
-            val uri = task?.localUri ?: return@launch
+            } ?: return@launch
+            val contentUri = task.localUri
+                ?.takeIf { it.isNotBlank() }
+                ?.let { android.net.Uri.parse(it) }
+                ?.takeIf { it.scheme == "content" }
+                ?: task.localPath?.let { path ->
+                    val f = java.io.File(path)
+                    if (f.exists()) {
+                        runCatching {
+                            FileProvider.getUriForFile(this@FloatingWindowService, "${packageName}.fileprovider", f)
+                        }.getOrNull()
+                    } else null
+                } ?: return@launch
             runCatching {
                 startActivity(
                     Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(android.net.Uri.parse(uri), task.mimeType)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        setDataAndType(contentUri, task.mimeType)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                 )
             }
@@ -502,15 +546,17 @@ class FloatingWindowService : Service() {
 
     /**
      * 关闭气泡（多功能面板内的显式按钮，阶段 46 起不再由长按直接触发）：
-     * 收起弹层 → 停掉前台服务 → 移除气泡。
-     *
-     * 同时把 `floatEnabled` 记为关闭，否则开机恢复/应用启动会把它再拉起来
-     * （用户想彻底消失，而不是"关了又回来"）；下次在应用内重新开启即可。
+     * 在应用级作用域持久化 floatEnabled=false（避免 onDestroy 取消服务 scope 中断写盘），
+     * 随后收起弹层并停掉前台服务。
      */
     private fun closeBubble() {
-        android.util.Log.d("FloatingWindowService", "长按气泡：关闭悬浮窗")
+        android.util.Log.d("FloatingWindowService", "关闭悬浮窗")
         hidePopup()
-        scope.launch { settings.setFloatEnabled(false) }
+        runCatching {
+            ClipDownApp.get().appScope.launch {
+                runCatching { settings.setFloatEnabled(false) }
+            }
+        }
         android.widget.Toast.makeText(this, "已关闭悬浮气泡，可在应用内重新开启", android.widget.Toast.LENGTH_SHORT).show()
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE)
@@ -557,7 +603,15 @@ class FloatingWindowService : Service() {
             }
             // found 时由 LinkCenter.detected 接管，进入自动流水线
         }
-        startActivity(Intent(this, ClipGateActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val started = runCatching {
+            startActivity(Intent(this, ClipGateActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.isSuccess
+        if (!started) {
+            manualRecognize = false
+            ClipGateActivity.onResult = null
+            uiState.value = PopupUiState.Mini(hint = "未能读取剪贴板")
+            return
+        }
         // 兜底：gate 未能获取焦点等异常场景下给出提示
         recognizeTimeoutJob?.cancel()
         recognizeTimeoutJob = scope.launch {
@@ -580,49 +634,49 @@ class FloatingWindowService : Service() {
     private fun observeLinks() {
         LinkCenter.detected
             .onEach { link ->
-                // 服务重启时 replay=1 会把上一条旧链接重播进来（例如长按关闭气泡前识别过的
-                // 那条），重新打开气泡就会立刻弹"已解析过，是否要再次解析"——旧链接直接忽略
                 if (link.detectedAtMillis < startedAtMs) return@onEach
-                // 前台 App 内的粘贴/读取由首页自行解析，不能在这里抢先自动下载并写入查重记录
-                if (!ClipboardIntent.shouldAutoSubmit(link.source)) return@onEach
-
-                val wasManual = manualRecognize
-                manualRecognize = false
-                recognizeTimeoutJob?.cancel()
-
-                // 识别记忆与已下载历史查重：三源判定统一走 SeenLinkGuard（阶段 82），
-                // 不在服务里手抄一份比对逻辑——两处实现漂移过一次（忘记接 dedupKey）。
-                val isSeen = withContext(Dispatchers.IO) {
-                    SeenLinkGuard.isSeen(link.url, settings.seenLinks.first())
-                }
-
-                if (isSeen) {
-                    // 已识别/已下载过：无论手动点击气泡还是自动触发，均提示用户确认是否再次下载
-                    if (wasManual || (autoPopupEnabled && popupFreeForAuto() && !isPromptSuppressed(link.url))) {
-                        markPromptSuppressed(link.url)
-                        uiState.value = PopupUiState.Mini(
-                            hint = "已识别过该链接，是否再次下载？",
-                            confirmLink = link
-                        )
-                        startDismissTimer()
-                    }
-                    return@onEach
-                }
-
-                withContext(Dispatchers.IO) {
-                    SeenLinkGuard.markSeen(
-                        link.url,
-                        settings = SeenLinkGuard.SettingsWriter { settings.markLinkSeen(it) }
-                    )
-                }
-
-                if (wasManual) {
-                    autoRecognize(link, force = true)
-                    return@onEach
-                }
-                if (autoPopupEnabled) autoRecognize(link) else pendingCount.intValue++
+                handleIncomingLink(link)
             }
             .launchIn(scope)
+    }
+
+    private fun handlePcSync(link: DetectedLink) {
+        scope.launch {
+            handleIncomingLink(link)
+        }
+    }
+
+    private suspend fun handleIncomingLink(link: DetectedLink) {
+        // 前台 App 内的粘贴/读取由首页自行解析，不能在这里抢先自动下载并写入查重记录
+        if (!ClipboardIntent.shouldAutoSubmit(link.source)) return
+
+        val wasManual = manualRecognize
+        manualRecognize = false
+        recognizeTimeoutJob?.cancel()
+
+        // 识别记忆与已下载历史查重：三源判定统一走 SeenLinkGuard（阶段 82）
+        val isSeen = withContext(Dispatchers.IO) {
+            SeenLinkGuard.isSeen(link.url, settings.seenLinks.first())
+        }
+
+        if (isSeen) {
+            if (wasManual || (autoPopupEnabled && popupFreeForAuto() && !isPromptSuppressed(link.url))) {
+                markPromptSuppressed(link.url)
+                uiState.value = PopupUiState.Mini(
+                    hint = "已识别过该链接，是否再次下载？",
+                    confirmLink = link
+                )
+                startDismissTimer()
+            }
+            return
+        }
+
+        // 不再在解析前写入 seen_links，避免网络抖动或风控失败后永久误报"已识别过"
+        if (wasManual) {
+            autoRecognize(link, force = true)
+            return
+        }
+        if (autoPopupEnabled) autoRecognize(link) else pendingCount.intValue++
     }
 
     // ---------- 自动流水线（阶段 15）：解析 → 自动下载，无 UI 确认 ----------
@@ -681,6 +735,11 @@ class FloatingWindowService : Service() {
                             selectedIndices = defaultSelection(parsed),
                             multiSelect = parsed.isAlbumMultiSelect
                         )
+                        // 非图集 Ready 由全屏悬浮弹窗承载（BubbleBar 只渲染 multiSelect 图集），
+                        // 必须挂载 popupHost，否则关闭自动下载或仅 Wi-Fi 挂起时不会弹出卡片
+                        if (!parsed.isAlbumMultiSelect) {
+                            ensurePopupHost()
+                        }
                         startDismissTimer()
                     } else if (uiState.value is PopupUiState.Panel && !parsed.isEmpty) {
                         // 面板占用时新解析结果不抢面板（阶段 46）：图集挑选延后，计数进搁置徽标
@@ -733,6 +792,7 @@ class FloatingWindowService : Service() {
 
     private fun startAutoDownload(link: com.clipdown.app.clip.DetectedLink, parsed: ParseResult, item: MediaItem) {
         val now = System.currentTimeMillis()
+        recentAutoDownloads.entries.removeAll { now - it.value > DedupeWindows.AUTO_DOWNLOAD_MS }
         val lastDown = recentAutoDownloads[link.url] ?: recentAutoDownloads[item.url] ?: 0L
         if (now - lastDown < DedupeWindows.AUTO_DOWNLOAD_MS) {
             android.util.Log.d("FloatingWindowService", "短时间内抑制同一媒体/链接重复自动下载: ${item.url}")
@@ -755,7 +815,10 @@ class FloatingWindowService : Service() {
                     status = DownloadStatus.DOWNLOADING
                 )
                 downloadingCount.intValue++
-                startService(DownloadService.intent(this@FloatingWindowService, DownloadService.ACTION_RESUME))
+                ContextCompat.startForegroundService(
+                    this@FloatingWindowService,
+                    DownloadService.intent(this@FloatingWindowService, DownloadService.ACTION_RESUME)
+                )
                 // 绿圈短闪后转入下载进度环（进度事件先到则由 watchAutoTask 直接切相位）
                 setPhase(BubblePhase.ParseOk)
                 scope.launch {
@@ -1010,12 +1073,22 @@ class FloatingWindowService : Service() {
             if (result.isSuccess) {
                 val parsed = result.getOrThrow()
                 LinkCenter.publishResult(parsed)
+                withContext(Dispatchers.IO) {
+                    SeenLinkGuard.markSeen(
+                        link.url,
+                        parsed.sourceUrl,
+                        SeenLinkGuard.SettingsWriter { settings.markLinkSeen(it) }
+                    )
+                }
                 setPhase(BubblePhase.ParseOk, revertMs = 1_200)
                 uiState.value = PopupUiState.Ready(
                     link, parsed,
                     selectedIndices = defaultSelection(parsed),
                     multiSelect = parsed.isAlbumMultiSelect
                 )
+                if (parsed.isAlbumMultiSelect) {
+                    removePopup()
+                }
             } else {
                 val e = result.exceptionOrNull()
                 val msg = (e as? ParseException)?.message ?: e?.message ?: "解析失败"
@@ -1065,7 +1138,10 @@ class FloatingWindowService : Service() {
                             }
                         },
                         onDownload = { downloadCurrent() },
-                        onRetry = { LinkCenter.last.value?.let { showAndParse(it) } },
+                        onRetry = {
+                            val target = (uiState.value as? PopupUiState.Failed)?.link ?: LinkCenter.last.value
+                            target?.let { showAndParse(it) }
+                        },
                         onOpenApp = { openApp() },
                         onOpenProfile = { openProfilePage() },
                         onDismiss = { hidePopup() }
@@ -1092,8 +1168,13 @@ class FloatingWindowService : Service() {
             }
         }
 
-        runCatching { wm.addView(view, params) }
-        popupHost = view
+        val added = runCatching { wm.addView(view, params) }.isSuccess
+        if (added) {
+            popupHost = view
+        } else {
+            lifecycleOwner.detach()
+            popupLifecycle = null
+        }
     }
 
     private fun removePopup() {
@@ -1139,9 +1220,25 @@ class FloatingWindowService : Service() {
                     val taskIds = withContext(Dispatchers.IO) {
                         DownloadController.enqueueAll(items, state.result.platform, state.result.title, state.result.sourceUrl, state.result.coverUrl)
                     }
-                    downloadingCount.intValue += taskIds.size
+                    taskIds.forEachIndexed { idx, taskId ->
+                        val item = items.getOrNull(idx)
+                        autoTasks[taskId] = DownloadRow(
+                            taskId = taskId,
+                            title = state.result.title ?: "未命名作品",
+                            platformName = state.result.platform.displayName,
+                            platformId = state.result.platform.id,
+                            kindLabel = kindLabel(item?.kind ?: MediaKind.IMAGE),
+                            percent = 0,
+                            status = DownloadStatus.DOWNLOADING
+                        )
+                        downloadingCount.intValue++
+                        watchAutoTask(taskId, state.link.url)
+                    }
                     markSuppressed(state.link.url)
-                    startService(DownloadService.intent(this@FloatingWindowService, DownloadService.ACTION_RESUME))
+                    ContextCompat.startForegroundService(
+                        this@FloatingWindowService,
+                        DownloadService.intent(this@FloatingWindowService, DownloadService.ACTION_RESUME)
+                    )
                 }
                 hidePopup()
             }
@@ -1161,7 +1258,10 @@ class FloatingWindowService : Service() {
                 DownloadController.enqueue(item, state.result.platform, state.result.title, state.result.sourceUrl, state.result.coverUrl)
             }
             downloadingCount.intValue++
-            startService(DownloadService.intent(this@FloatingWindowService, DownloadService.ACTION_RESUME))
+            ContextCompat.startForegroundService(
+                this@FloatingWindowService,
+                DownloadService.intent(this@FloatingWindowService, DownloadService.ACTION_RESUME)
+            )
 
             // 订阅进度：下载/合并/完成/失败全部在弹窗内呈现
             DownloadController.engine().progress.collect { e ->
@@ -1220,23 +1320,17 @@ class FloatingWindowService : Service() {
     }
 
     private fun openApp() {
-        startActivity(
-            Intent(this, com.clipdown.app.ui.MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        )
+        runCatching {
+            startActivity(
+                Intent(this, com.clipdown.app.ui.MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
+        }
         hidePopup()
     }
 
     // ---------- 基础设施 ----------
 
-    /**
-     * 把自造的 Lifecycle / SavedState 宿主挂到 View 树上。
-     *
-     * 这里用反射调用 ViewTree*.set：
-     * 这两个类是 AndroidX 的内部工具类，在不同版本间会在 `lifecycle-runtime` 与
-     * `lifecycle-runtime-android` 之间迁移，直接静态引用会导致编译期依赖脆弱；
-     * 反射调用可以保证只要运行时 classpath 里存在就能正常工作。
-     */
     private fun bindOwners(view: View, owner: OverlayLifecycleOwner) {
         runCatching {
             val c = Class.forName("androidx.lifecycle.ViewTreeLifecycleOwner")
@@ -1245,6 +1339,10 @@ class FloatingWindowService : Service() {
         runCatching {
             val c = Class.forName("androidx.savedstate.ViewTreeSavedStateRegistryOwner")
             c.getMethod("set", View::class.java, SavedStateRegistryOwner::class.java).invoke(null, view, owner)
+        }
+        runCatching {
+            val c = Class.forName("androidx.lifecycle.ViewTreeViewModelStoreOwner")
+            c.getMethod("set", View::class.java, ViewModelStoreOwner::class.java).invoke(null, view, owner)
         }
     }
 
@@ -1272,10 +1370,10 @@ class FloatingWindowService : Service() {
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID, n,
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             )
         } else {
             startForeground(NOTIFICATION_ID, n)
@@ -1283,6 +1381,15 @@ class FloatingWindowService : Service() {
     }
 
     companion object {
+        @Volatile
+        private var activeInstance: FloatingWindowService? = null
+
+        /** 若悬浮窗服务正在运行，直接将 PC_SYNC 链接转交给气泡处理；未运行时返回 false */
+        fun dispatchPcSync(link: DetectedLink): Boolean {
+            val svc = activeInstance ?: return false
+            svc.handlePcSync(link)
+            return true
+        }
         private const val CHANNEL_MONITOR = "clipdown_monitor"
         private const val NOTIFICATION_ID = 9002
         private const val SUPPRESS_MS = DedupeWindows.AUTO_RESCAN_SUPPRESS_MS

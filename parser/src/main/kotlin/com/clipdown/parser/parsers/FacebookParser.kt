@@ -67,6 +67,8 @@ class FacebookParser : PlatformParser {
                 )
             }
             images.take(12).forEachIndexed { i, u ->
+                val ext = u.substringBefore('?').substringAfterLast('.', "jpg").lowercase()
+                    .takeIf { it in setOf("jpg", "jpeg", "png", "webp") } ?: "jpg"
                 add(
                     MediaItem(
                         id = "fb-i-$i",
@@ -74,7 +76,7 @@ class FacebookParser : PlatformParser {
                         kind = MediaKind.IMAGE,
                         quality = "图片 ${i + 1}",
                         rank = 60 - i,
-                        container = "jpg",
+                        container = ext,
                         headers = mapOf("Referer" to "https://www.facebook.com/")
                     )
                 )
@@ -105,9 +107,7 @@ class FacebookParser : PlatformParser {
 
     /** 把桌面链接改写为移动版，降低页面复杂度与风控概率 */
     private fun toMobile(url: String): String = url
-        .replace("https://www.facebook.com/", "https://m.facebook.com/")
-        .replace("https://web.facebook.com/", "https://m.facebook.com/")
-        .let { if (it.contains("m.facebook.com") || it.contains("mbasic")) it else it }
+        .replace(Regex("""^https?://(?:www\.|web\.)?facebook\.com/""", RegexOption.IGNORE_CASE), "https://m.facebook.com/")
 
     private fun extractVideos(html: String): List<String> {
         val out = linkedSetOf<String>()
@@ -122,16 +122,21 @@ class FacebookParser : PlatformParser {
         HtmlUtil.meta(html, "og:video:url")?.let { out.add(it) }
         HtmlUtil.meta(html, "og:video")?.let { out.add(it) }
         Regex("""(https://video\.f[a-z0-9\-.]*\.fbcdn\.net/[^"'\s\\]+?\.mp4[^"'\s\\]*)""")
-            .findAll(html).forEach { out.add(it.groupValues[1]) }
+            .findAll(html).forEach { out.add(HtmlUtil.unescapeJsonOf(it.groupValues[1])) }
         return out.distinct()
     }
 
     private fun extractImages(html: String): List<String> {
         val out = linkedSetOf<String>()
-        HtmlUtil.meta(html, "og:image")?.let { out.add(it.substringBefore("?")) }
-        HtmlUtil.jsonField(html, "uri").forEach { if (it.startsWith("http")) out.add(it.substringBefore("?")) }
-        Regex("""(https://scontent\.f[a-z0-9\-.]*\.fbcdn\.net/[^"'\s\\]+?\.(?:jpg|png))""")
-            .findAll(html).forEach { out.add(it.groupValues[1]) }
+        // 严禁剥离 query：fbcdn.net 必须保留 oh=/oe= 鉴权签名，否则 CDN 100% 返回 403
+        HtmlUtil.meta(html, "og:image")?.takeIf { it.startsWith("http") }?.let { out.add(it) }
+        HtmlUtil.jsonField(html, "uri").forEach { u ->
+            if (u.startsWith("http") && u.contains("scontent.") && u.contains("fbcdn.net")) {
+                out.add(u)
+            }
+        }
+        Regex("""(https://scontent\.f[a-z0-9\-.]*\.fbcdn\.net/[^"'\s<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\s<>]*)?)""")
+            .findAll(html).forEach { out.add(HtmlUtil.unescapeJsonOf(it.groupValues[1])) }
         return out.distinct()
     }
 }

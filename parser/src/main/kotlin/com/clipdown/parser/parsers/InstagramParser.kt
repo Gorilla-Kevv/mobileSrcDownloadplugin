@@ -112,7 +112,7 @@ class InstagramParser : PlatformParser {
         // 3) oEmbed 兜底（Reel 视频严禁将缩略图封面作为下载内容）
         if (!isReel) {
             val oembed = runCatching {
-                ctx.http.get("https://api.instagram.com/oembed/?url=$url", headers).body
+                ctx.http.get("https://api.instagram.com/oembed/?url=${urlEncode(url)}", headers).body
             }.getOrNull()
             if (!oembed.isNullOrBlank()) {
                 val thumbnail = HtmlUtil.jsonField(oembed, "thumbnail_url").firstOrNull()
@@ -238,10 +238,12 @@ class InstagramParser : PlatformParser {
             throw ParseException("页面缺少 LSD 令牌", platform)
         }
 
-        // 提取并自动补齐 CSRF 令牌（兼容用户仅复制 sessionid 的情况）
+        // 提取并自动补齐 CSRF 令牌（兼容用户仅复制 sessionid 的情况；遍历全部 Set-Cookie 头）
+        val csrfFromSetCookie = page.headers.values("Set-Cookie")
+            .firstNotNullOfOrNull { Regex("""csrftoken=([^;]+)""").find(it)?.groupValues?.getOrNull(1) }
         val extractedCsrf = Regex("csrftoken=([^;]+)").find(cookie)?.groupValues?.getOrNull(1)
             ?: Regex(""""(?:csrf_token|csrftoken)":"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
-            ?: Regex("""csrftoken=([^;]+)""").find(page.header("set-cookie") ?: "")?.groupValues?.getOrNull(1)
+            ?: csrfFromSetCookie
             ?: ""
         val effectiveCookie = if (cookie.contains("csrftoken=")) cookie
         else if (extractedCsrf.isNotBlank()) "$cookie; csrftoken=$extractedCsrf"
@@ -644,12 +646,13 @@ class InstagramParser : PlatformParser {
         // 【核心约束】Reel 视频类型不变性 (Reel Type Invariance)：
         // 链接为 Reel 时，如果未提取到视频，绝不能把缩略图封面伪造成可下载图片加入媒体列表！
         if (!isReel || videos.isNotEmpty()) {
-            images.filter { it.startsWith("http") }.take(12).forEachIndexed { i, u ->
+            val validImages = images.filter { it.startsWith("http") }.take(12)
+            validImages.forEachIndexed { i, u ->
                 media += MediaItem(
                     id = "ig-w-i-$i",
                     url = u,
                     kind = MediaKind.IMAGE,
-                    quality = if (images.size > 1) "图 ${i + 1}" else "原图",
+                    quality = if (validImages.size > 1) "图 ${i + 1}" else "原图",
                     rank = 80 - i,
                     container = "jpg",
                     headers = igHeaders
@@ -657,13 +660,12 @@ class InstagramParser : PlatformParser {
             }
 
             // 链接带 img_index=N 时（用户在图集里复制了第 N 张），把该图排到首位作为默认选中
-            val imgIndex = Regex("img_index=(\\d+)").find(sourceUrl)?.groupValues?.get(1)?.toInt()
-            if (imgIndex != null && imgIndex in 1..images.size) {
-                val list = images.toList()
-                val ordered = listOf(imgIndex - 1) + list.indices.filter { it != imgIndex - 1 }
+            val imgIndex = Regex("img_index=(\\d+)").find(sourceUrl)?.groupValues?.get(1)?.toIntOrNull()
+            if (imgIndex != null && imgIndex in 1..validImages.size) {
+                val ordered = listOf(imgIndex - 1) + validImages.indices.filter { it != imgIndex - 1 }
                 media.removeAll { it.id.startsWith("ig-w-i-") }
                 ordered.forEachIndexed { i, idx ->
-                    val u = list[idx]
+                    val u = validImages[idx]
                     media += MediaItem(
                         id = "ig-w-i-$i",
                         url = u,

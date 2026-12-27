@@ -2,12 +2,14 @@ package com.clipdown.downloader.storage
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.OutputStream
 
 /**
@@ -40,10 +42,28 @@ object MediaStoreWriter {
     ): Uri? {
         if (!file.exists() || file.length() == 0L) return null
         val dir = subDir.ifBlank { DEFAULT_APP_DIR }
+        val normalizedMime = normalizeMimeType(mimeType, fileName)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            saveQ(context, file, fileName, mimeType, dir)
+            saveQ(context, file, fileName, normalizedMime, dir)
         } else {
-            saveLegacy(context, file, fileName, dir)
+            saveLegacy(context, file, fileName, normalizedMime, dir)
+        }
+    }
+
+    private fun normalizeMimeType(mimeType: String, fileName: String): String {
+        val m = mimeType.trim().lowercase()
+        return when {
+            m == "image/jpg" -> "image/jpeg"
+            m == "image/*" || m.isBlank() -> when (fileName.substringAfterLast('.', "").lowercase()) {
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                "mp4" -> "video/mp4"
+                "webm" -> "video/webm"
+                "m4a", "mp3" -> "audio/mp4"
+                else -> "image/jpeg"
+            }
+            else -> mimeType
         }
     }
 
@@ -73,15 +93,21 @@ object MediaStoreWriter {
 
         val uri = context.contentResolver.insert(collection, values) ?: return null
         return try {
-            context.contentResolver.openOutputStream(uri)?.use { os: OutputStream ->
+            val expectedBytes = file.length()
+            val stream = context.contentResolver.openOutputStream(uri)
+                ?: throw IOException("无法打开 MediaStore 输出流: $uri")
+            val copiedBytes = stream.use { os: OutputStream ->
                 FileInputStream(file).use { it.copyTo(os) }
+            }
+            if (copiedBytes != expectedBytes) {
+                throw IOException("MediaStore 写入字节不一致: copied=$copiedBytes expected=$expectedBytes")
             }
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             context.contentResolver.update(uri, values, null, null)
             uri
         } catch (e: Exception) {
-            context.contentResolver.delete(uri, null, null)
+            runCatching { context.contentResolver.delete(uri, null, null) }
             null
         }
     }
@@ -91,16 +117,35 @@ object MediaStoreWriter {
         context: Context,
         file: File,
         fileName: String,
+        mimeType: String,
         subDir: String
     ): Uri? {
         return runCatching {
+            val rootType = when {
+                mimeType.startsWith("video") -> Environment.DIRECTORY_MOVIES
+                mimeType.startsWith("audio") -> Environment.DIRECTORY_MUSIC
+                mimeType.startsWith("image") -> Environment.DIRECTORY_PICTURES
+                else -> Environment.DIRECTORY_DOWNLOADS
+            }
             val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                Environment.getExternalStoragePublicDirectory(rootType),
                 subDir
             )
             if (!dir.exists()) dir.mkdirs()
             val target = File(dir, fileName)
             file.copyTo(target, overwrite = true)
+            if (target.length() != file.length()) {
+                target.delete()
+                return null
+            }
+            runCatching {
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(target.absolutePath),
+                    arrayOf(mimeType),
+                    null
+                )
+            }
             Uri.fromFile(target)
         }.getOrNull()
     }

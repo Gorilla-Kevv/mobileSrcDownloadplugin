@@ -1,83 +1,66 @@
+/**
+ * ClipDown 跨端助手 - ISOLATED World Message Relay (run_at: document_start)
+ * 仅接收同源 MAIN world page-network-hook.js 发来的白名单媒体响应，
+ * 严禁透传任意字段（杜绝页面脚本伪造 action 触发后台特权操作）。
+ */
 (function () {
   "use strict";
-  if (window.__clipDownInstagramHook) return;
-  window.__clipDownInstagramHook = true;
-  function notify(url, text) {
-    if (!text || text.length < 30) return;
-    const source = String(url || "");
-    if (!source.includes("graphql") && !source.includes("/api/v1/") &&
-        !text.includes("video_versions") && !text.includes("image_versions2") &&
-        !text.includes("xdt_shortcode_media")) return;
-    const message = { type: "CLIPDOWN_INSTAGRAM_RESPONSE", url: source, body: text };
-    if (chrome.runtime?.id) chrome.runtime.sendMessage(message).catch(() => {});
-  }
 
-  window.addEventListener("message", event => {
-    if (event.source === window && event.data?.type === "CLIPDOWN_INSTAGRAM_RESPONSE") {
-      chrome.runtime.sendMessage(event.data).catch(() => {});
-    }
-  });
+  if (window.__CLIPDOWN_RELAY_INSTALLED__) return;
+  window.__CLIPDOWN_RELAY_INSTALLED__ = true;
 
-  const originalOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (method, url) {
-    this.addEventListener("load", () => {
-      try {
-        if (this.status === 200 && this.responseType !== "blob" && this.responseType !== "arraybuffer") {
-          notify(url, this.responseText);
-        }
-      } catch (_) {}
-    });
-    return originalOpen.apply(this, arguments);
-  };
+  const ALLOWED_TYPES = new Set([
+    "CLIPDOWN_INSTAGRAM_RESPONSE",
+    "CLIPDOWN_XHS_FEED_RESPONSE",
+    "CLIPDOWN_X_GRAPHQL_RESPONSE"
+  ]);
+  const MAX_BODY_CHARS = 2 * 1024 * 1024;
+  const MAX_LOCAL_CACHE = 8;
 
-  if (window.fetch) {
-    const originalFetch = window.fetch;
-    window.fetch = function () {
-      const request = arguments[0];
-      const url = typeof request === "string" ? request : request?.url;
-      return originalFetch.apply(this, arguments).then(response => {
-        if (response.ok) response.clone().text().then(text => notify(url, text)).catch(() => {});
-        return response;
-      });
+  // 在 ISOLATED world 内保留近期捕获缓存，供 content-script.js 在 SPA 场景下直接查阅
+  if (!window.__clipdownPageCaptures) {
+    window.__clipdownPageCaptures = {
+      CLIPDOWN_INSTAGRAM_RESPONSE: [],
+      CLIPDOWN_XHS_FEED_RESPONSE: [],
+      CLIPDOWN_X_GRAPHQL_RESPONSE: []
     };
   }
 
-  // content_scripts 在 isolated world 中运行；MAIN world 脚本尽早覆盖页面自己的请求。
-  const script = document.createElement("script");
-  script.textContent = `(${function () {
-    if (window.__clipDownInstagramMainHook) return;
-    window.__clipDownInstagramMainHook = true;
-    function notify(url, text) {
-      if (!text || text.length < 30) return;
-      const source = String(url || "");
-      if (!source.includes("graphql") && !source.includes("/api/v1/") &&
-          !text.includes("video_versions") && !text.includes("image_versions2") &&
-          !text.includes("xdt_shortcode_media")) return;
-      window.postMessage({ type: "CLIPDOWN_INSTAGRAM_RESPONSE", url: source, body: text }, location.origin);
-    }
-    const originalOpen = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function (method, url) {
-      this.addEventListener("load", () => {
-        try {
-          if (this.status === 200 && this.responseType !== "blob" && this.responseType !== "arraybuffer") {
-            notify(url, this.responseText);
+  window.addEventListener("message", (event) => {
+    if (event.source !== window) return;
+    if (event.origin !== window.location.origin) return;
+
+    const d = event.data;
+    if (!d || typeof d !== "object" || d.__clipdown !== true) return;
+    if (typeof d.type !== "string" || !ALLOWED_TYPES.has(d.type)) return;
+    if (typeof d.body !== "string" || d.body.length < 20 || d.body.length > MAX_BODY_CHARS) return;
+
+    // 严格构造白名单载荷，绝不透传 action 等其他字段
+    const payload = {
+      type: d.type,
+      url: typeof d.url === "string" ? d.url : "",
+      body: d.body
+    };
+
+    try {
+      const bucket = window.__clipdownPageCaptures[d.type];
+      if (Array.isArray(bucket)) {
+        if (!bucket.some((entry) => entry.body === payload.body)) {
+          bucket.push({ url: payload.url, body: payload.body, ts: Date.now() });
+          if (bucket.length > MAX_LOCAL_CACHE) {
+            bucket.splice(0, bucket.length - MAX_LOCAL_CACHE);
           }
-        } catch (_) {}
-      });
-      return originalOpen.apply(this, arguments);
-    };
-    if (window.fetch) {
-      const originalFetch = window.fetch;
-      window.fetch = function () {
-        const request = arguments[0];
-        const url = typeof request === "string" ? request : request?.url;
-        return originalFetch.apply(this, arguments).then(response => {
-          if (response.ok) response.clone().text().then(text => notify(url, text)).catch(() => {});
-          return response;
-        });
-      };
-    }
-  }.toString()})();`;
-  (document.head || document.documentElement).appendChild(script);
-  script.remove();
+        }
+      }
+    } catch (_) {}
+
+    try {
+      if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
+        const res = chrome.runtime.sendMessage(payload);
+        if (res && typeof res.catch === "function") {
+          res.catch(() => {});
+        }
+      }
+    } catch (_) {}
+  });
 })();

@@ -73,7 +73,7 @@ private val routes = listOf(Route.Home, Route.Profile, Route.Downloads, Route.Se
  * 5. 【细腻触觉反馈】：滑动手势过界与点击标签页均触发细微触觉震动反馈。
  */
 @Composable
-fun AppNav(openParse: Boolean, openProfile: Boolean = false) {
+fun AppNav(openParseNonce: Int = 0, openProfileNonce: Int = 0) {
     val pagerState = rememberPagerState(initialPage = 0) { routes.size }
     val coroutineScope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -87,9 +87,16 @@ fun AppNav(openParse: Boolean, openProfile: Boolean = false) {
         }
     }
 
-    // 外部指令跳转主页标签页（例如来自气泡快捷入口或 Intent）
-    LaunchedEffect(openProfile) {
-        if (openProfile) {
+    // 外部指令跳转首页解析（系统分享等，兼容 singleTop onNewIntent）
+    LaunchedEffect(openParseNonce) {
+        if (openParseNonce > 0 && pagerState.currentPage != 0) {
+            scrollToPage(0)
+        }
+    }
+
+    // 外部指令跳转主页标签页（例如来自气泡快捷入口或 Intent，兼容 singleTop onNewIntent）
+    LaunchedEffect(openProfileNonce) {
+        if (openProfileNonce > 0) {
             scrollToPage(1)
         }
     }
@@ -202,12 +209,12 @@ fun AppNav(openParse: Boolean, openProfile: Boolean = false) {
         ) { page ->
             when (page) {
                 0 -> HomeScreen(
-                    autoFocusParse = openParse,
+                    autoFocusParseNonce = openParseNonce,
                     onOpenProfile = { scrollToPage(1) },
                     onOpenDownloads = { scrollToPage(2) }
                 )
                 1 -> ProfileScreen()
-                2 -> DownloadsScreen()
+                2 -> DownloadsScreen(isCurrentPage = pagerState.currentPage == 2)
                 3 -> SettingsScreen()
             }
         }

@@ -88,10 +88,16 @@ object ParserEngine {
         androidContext?.let { this.logger?.invoke("ParserEngine", "bootstrapped with ${System.identityHashCode(it)}") }
     }
 
-    /** 运行时热更新配置（设置页改动后立即生效） */
+    /** 运行时热更新配置（设置页改动后立即生效；复用底层 OkHttp 连接池避免线程泄漏） */
+    @Synchronized
     fun updateConfig(newConfig: ParserConfig) {
         config = newConfig
-        http = OkHttpFacade(newConfig.connectTimeoutMs, newConfig.readTimeoutMs)
+        val current = http
+        http = if (current is OkHttpFacade) {
+            current.withTimeouts(newConfig.connectTimeoutMs, newConfig.readTimeoutMs)
+        } else {
+            OkHttpFacade(newConfig.connectTimeoutMs, newConfig.readTimeoutMs)
+        }
     }
 
     fun currentConfig(): ParserConfig = config
@@ -193,8 +199,10 @@ object ParserEngine {
      */
     fun parse(rawUrl: String): ParseResult {
         var url = UrlUtil.normalize(rawUrl)
-        var platform = UrlUtil.detectPlatform(url)
-            ?: throw ParseException("暂不支持该链接：$url", retryable = false)
+        if (!UrlUtil.isSafeExternalUrl(url)) {
+            throw ParseException("不支持的链接地址：$url", retryable = false)
+        }
+        var platform = UrlUtil.detectPlatform(url) ?: Platform.GENERIC
 
         if (!config.isEnabled(platform)) {
             throw ParseException("${platform.displayName} 未开启监听", platform, retryable = false)
@@ -203,7 +211,7 @@ object ParserEngine {
         // 1) 短链展开：展开后平台可能变化（如 xhslink -> xiaohongshu）
         if (UrlUtil.isShortLink(url)) {
             val expanded = runCatching { expand(url) }.getOrNull()
-            if (!expanded.isNullOrBlank()) {
+            if (!expanded.isNullOrBlank() && UrlUtil.isSafeExternalUrl(expanded)) {
                 url = UrlUtil.normalize(expanded)
                 UrlUtil.detectPlatform(url)?.let { platform = it }
             }
@@ -248,32 +256,45 @@ object ParserEngine {
         )
     }
 
-    /** 短链展开：优先 HEAD 取 Location，失败时用 GET 跟随重定向的最终 URL */
+    /** 短链展开：优先 HEAD（不跟随重定向）取 Location，失败时用 GET 跟随重定向的最终 URL；强制 SSRF 校验 */
     fun expand(url: String): String? {
+        if (!UrlUtil.isSafeExternalUrl(url)) return null
         var current = url
+        val visited = hashSetOf(current)
         repeat(config.maxRedirect) {
             val resp = runCatching {
                 http.head(current, mapOf("User-Agent" to config.userAgents.desktop))
             }.getOrNull()
-            val location = resp?.header("Location")
+            val location = resp?.header("Location")?.trim()
             if (location.isNullOrBlank()) {
                 val getResp = runCatching {
                     http.get(current, mapOf("User-Agent" to config.userAgents.desktop))
                 }.getOrNull()
                 val final = getResp?.finalUrl
                 if (!final.isNullOrBlank() && final != current) {
-                    // 平台常把"未登录访问"跳到 /login?redirectPath=<真实地址>：
-                    // 直接返回 final 会把登录页当成目标（实测短链展开因此把主页链接判成了笔记页）
-                    loginRedirectTarget(final)?.let { return UrlUtil.normalize(it) }
-                    return final
+                    loginRedirectTarget(final)?.let { target ->
+                        val norm = UrlUtil.normalize(target)
+                        if (UrlUtil.isSafeExternalUrl(norm)) return norm
+                    }
+                    if (UrlUtil.isSafeExternalUrl(final)) return final
+                    return current
                 }
-                // 小红书 xhslink 等短链常返回 200 的中转页（meta refresh / JS 跳转 / 纯 <a href>）
-                // 而不是 3xx，OkHttp 不会跟随，此时必须从页面里把真实地址抠出来
                 val fromHtml = redirectFromHtml(getResp?.body, current)
-                if (!fromHtml.isNullOrBlank()) return UrlUtil.normalize(fromHtml)
+                if (!fromHtml.isNullOrBlank()) {
+                    val norm = UrlUtil.normalize(fromHtml)
+                    if (UrlUtil.isSafeExternalUrl(norm)) return norm
+                }
                 return current
             }
-            current = if (location.startsWith("http")) location else UrlUtil.normalize(location)
+            val resolved = runCatching { java.net.URI(current).resolve(location).toString() }
+                .getOrNull() ?: return current
+            loginRedirectTarget(resolved)?.let { target ->
+                val norm = UrlUtil.normalize(target)
+                if (UrlUtil.isSafeExternalUrl(norm)) return norm
+            }
+            if (!UrlUtil.isSafeExternalUrl(resolved)) return current
+            if (!visited.add(resolved)) return current
+            current = resolved
         }
         return current
     }
@@ -302,15 +323,27 @@ object ParserEngine {
      */
     internal fun redirectFromHtml(body: String?, excludeHost: String = ""): String? {
         if (body.isNullOrBlank()) return null
+        fun safeRedirect(raw: String?): String? {
+            val candidate = raw?.trim()?.trim('\'', '"')?.replace("&amp;", "&") ?: return null
+            if (candidate.isBlank()) return null
+            val resolved = if (candidate.startsWith("http://", true) || candidate.startsWith("https://", true)) {
+                candidate
+            } else if (excludeHost.startsWith("http://", true) || excludeHost.startsWith("https://", true)) {
+                runCatching { java.net.URI(excludeHost).resolve(candidate).toString() }.getOrNull() ?: return null
+            } else {
+                return null
+            }
+            return resolved.takeIf { UrlUtil.isSafeExternalUrl(it) }
+        }
         Regex(
             """<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*?content\s*=\s*["'][^"']*?url\s*=\s*([^"'\s>]+)""",
             RegexOption.IGNORE_CASE
         ).find(body)?.groupValues?.getOrNull(1)
-            ?.let { return UrlUtil.decode(it.trim().trim('\'')) }
+            ?.let { safeRedirect(UrlUtil.decode(it.trim().trim('\'')))?.let { ok -> return ok } }
         Regex("""location(?:\.href)?\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .find(body)?.groupValues?.getOrNull(1)?.let { return it }
+            .find(body)?.groupValues?.getOrNull(1)?.let { safeRedirect(it)?.let { ok -> return ok } }
         Regex("""location\.replace\(\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .find(body)?.groupValues?.getOrNull(1)?.let { return it }
+            .find(body)?.groupValues?.getOrNull(1)?.let { safeRedirect(it)?.let { ok -> return ok } }
         // 纯 <a href> 中转页：只认落在已知平台域名上的链接，避免把 CDN / 脚本地址当目标
         val skip = UrlUtil.hostOf(excludeHost)
         Regex("""(https?://[A-Za-z0-9\-._~%:]+(?:/[^\s"'<>\\]*)?)""")
@@ -318,7 +351,7 @@ object ParserEngine {
             .map { it.groupValues[1] }
             .firstOrNull { url ->
                 val h = UrlUtil.hostOf(url)
-                h.isNotBlank() && h != skip && UrlUtil.detectPlatform(url) != null
+                h.isNotBlank() && h != skip && UrlUtil.detectPlatform(url) != null && UrlUtil.isSafeExternalUrl(url)
             }?.let { return it.replace("&amp;", "&") }   // HTML 属性里的 &amp; 要还原，否则后续 query 参数名被写坏
         return null
     }

@@ -28,7 +28,7 @@ class TaskRepository internal constructor(private val db: TaskDatabase) {
     val activeIds: StateFlow<Set<String>> = _activeIds.asStateFlow()
 
     fun refresh() {
-        val list = runCatching { db.all() }.getOrDefault(emptyList())
+        val list = runCatching { db.all() }.getOrNull() ?: return
         _tasks.value = list
         _activeIds.value = list.filter { it.status.isActive }.map { it.id }.toSet()
     }
@@ -81,8 +81,19 @@ class TaskRepository internal constructor(private val db: TaskDatabase) {
     /** 跨端批量同步保存任务元数据记录 */
     fun saveRecords(list: List<TaskEntity>) {
         if (list.isEmpty()) return
-        list.forEach { db.insert(it) }
+        db.insertBatch(list)
         refresh()
+    }
+
+    /**
+     * 跨端同步合并任务记录：插入新任务，对已存在任务仅更新非本地元数据，
+     * 完整保留 local_uri / local_path / audio_url / headers 等本机字段。
+     */
+    fun mergeSyncedRecords(records: List<TaskEntity>): Int {
+        if (records.isEmpty()) return 0
+        val count = db.mergeSyncedRecords(records)
+        refresh()
+        return count
     }
 
     companion object {

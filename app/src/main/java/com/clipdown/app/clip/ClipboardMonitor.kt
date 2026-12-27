@@ -88,21 +88,22 @@ object ClipboardMonitor {
 
     /** 读取剪贴板文本；Android 10+ 非前台场景会返回 null 或空串 */
     fun readText(): String? {
-        val cm = clipboard ?: return null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !foreground) {
             // 后台受限：直接放弃，交由借道 / 无障碍通道处理，避免无意义的异常
             return null
         }
+        return readTextDirect()
+    }
+
+    /** 借道读取：由透明 Activity 在窗口获焦后调用，不永久改写主界面 foreground 状态 */
+    fun readFromGate(): String? = readTextDirect()
+
+    private fun readTextDirect(): String? {
+        val cm = clipboard ?: return null
         return runCatching {
             val clip: ClipData? = cm.primaryClip
             if (clip == null || clip.itemCount == 0) null
             else clip.getItemAt(0)?.coerceToText(app)?.toString()
         }.getOrNull()?.takeIf { it.isNotBlank() }
-    }
-
-    /** 借道读取：由透明 Activity 在 onResume 中调用，此时进程处于前台 */
-    fun readFromGate(): String? {
-        foreground = true
-        return readText()
     }
 }

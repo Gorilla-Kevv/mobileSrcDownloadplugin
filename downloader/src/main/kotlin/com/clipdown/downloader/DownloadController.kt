@@ -65,6 +65,8 @@ object DownloadController {
         engine?.updateConfig(config)
     }
 
+    private val enqueueLock = Any()
+
     /**
      * 把解析出的媒体项加入下载队列。
      *
@@ -80,71 +82,81 @@ object DownloadController {
         sourceUrl: String? = null,
         coverUrl: String? = null
     ): String {
-        // 入口兜底（修复 9 的第二道防线）：不管解析哪条路径漏了转义，入库 URL 必须干净——
-        // 页面转义形态随版本变化，曾出现 video_versions 单层 \/ 残留导致 CDN 403
-        val cleanUrl = sanitizeTaskUrl(item.url)
+        val taskId = synchronized(enqueueLock) {
+            // 入口兜底（修复 9 的第二道防线）：不管解析哪条路径漏了转义，入库 URL 必须干净——
+            // 页面转义形态随版本变化，曾出现 video_versions 单层 \/ 残留导致 CDN 403
+            val cleanUrl = sanitizeTaskUrl(item.url)
 
-        // 防重复下载（阶段 79）：若同一个媒体已经在队列进行中（或 15 秒内刚完成），直接复用现有任务。
-        // 比对必须用 [UrlUtil.dedupKey] 而不是原始 URL：小红书/X/IG 的媒体直链带轮换签名，
-        // 两次解析同一视频会拿到不同 query，裸串比对会漏判，导致「载 2 次同一个视频」。
-        // 有 sourceUrl 时再要求来源帖子一致，避免不同帖子共用同一 CDN 资源时误合并。
-        val urlKey = UrlUtil.dedupKey(cleanUrl)
-        val existingActive = repository().tasks.value.firstOrNull { t ->
-            UrlUtil.dedupKey(t.url) == urlKey &&
-                (sourceUrl == null || t.sourceUrl == null || t.sourceUrl == sourceUrl) &&
-                (t.status.isActive ||
-                    (t.status == DownloadStatus.COMPLETED && System.currentTimeMillis() - t.updatedAt < RECENTLY_COMPLETED_MS))
-        }
-        if (existingActive != null) {
-            ensureServiceStarted()
-            return existingActive.id
-        }
+            // 防重复下载（阶段 79）：若同一个媒体已经在队列进行中（或 15 秒内刚完成），直接复用现有任务。
+            val urlKey = UrlUtil.dedupKey(cleanUrl)
+            val existingActive = repository().tasks.value.firstOrNull { t ->
+                UrlUtil.dedupKey(t.url) == urlKey &&
+                    (sourceUrl == null || t.sourceUrl == null || t.sourceUrl == sourceUrl) &&
+                    (t.status.isActive ||
+                        (t.status == DownloadStatus.COMPLETED && System.currentTimeMillis() - t.updatedAt < RECENTLY_COMPLETED_MS))
+            }
+            if (existingActive != null) {
+                return@synchronized existingActive.id
+            }
 
-        // 只记录**来源帖子 URL**进入「已解析链接」表。
-        // 旧实现把媒体直链（cleanUrl）也写进去，会让这张表被每个媒体文件永久污染一行，
-        // 且媒体 URL 与页面 URL 不同域，对"已解析"提示毫无用处。
-        sourceUrl?.takeIf { it.isNotBlank() }?.let { database?.markLinkSeen(it) }
-        val kind = when {
-            item.isPlaylist || item.container == "m3u8" ||
-                cleanUrl.substringBefore('?').endsWith(".m3u8") -> TaskKind.HLS
-            !item.audioUrl.isNullOrBlank() -> TaskKind.DASH
-            else -> TaskKind.SINGLE
-        }
-        val ext = when (kind) {
-            TaskKind.HLS -> "mp4"
-            TaskKind.DASH -> "mp4"
-            TaskKind.SINGLE -> (item.container ?: guessExt(cleanUrl)).lowercase()
-        }
-        val base = UrlUtil.sanitizeFileName(title ?: item.fileNameHint ?: "clipdown")
-        val fileName = "$base-${
-            UUID.randomUUID().toString().take(4)
-        }.$ext"
+            // 只记录**来源帖子 URL**进入「已解析链接」表。
+            sourceUrl?.takeIf { it.isNotBlank() }?.let { database?.markLinkSeen(it) }
+            val kind = when {
+                item.isPlaylist || item.container == "m3u8" ||
+                    cleanUrl.substringBefore('?').endsWith(".m3u8") -> TaskKind.HLS
+                !item.audioUrl.isNullOrBlank() -> TaskKind.DASH
+                else -> TaskKind.SINGLE
+            }
+            val ext = when (kind) {
+                TaskKind.HLS -> "mp4"
+                TaskKind.DASH -> "mp4"
+                TaskKind.SINGLE -> (item.container ?: guessExt(cleanUrl)).lowercase()
+            }
+            val base = UrlUtil.sanitizeFileName(title ?: item.fileNameHint ?: "clipdown")
+            val fileName = "$base-${
+                UUID.randomUUID().toString().take(4)
+            }.$ext"
 
-        val mime = when {
-            item.mimeType != null -> item.mimeType!!
+            val mime = resolveMimeType(item.mimeType, kind, ext)
+
+            val task = TaskEntity(
+                id = UUID.randomUUID().toString(),
+                title = title ?: base,
+                url = cleanUrl,
+                audioUrl = item.audioUrl,
+                headers = item.headers,
+                audioHeaders = item.audioHeaders ?: item.headers,
+                fileName = fileName,
+                mimeType = mime,
+                container = ext,
+                kind = kind,
+                platformId = platform.id,
+                coverUrl = coverUrl ?: if (mime.startsWith("image/")) cleanUrl else null,
+                sourceUrl = sourceUrl
+            )
+            engine().enqueue(task)
+            task.id
+        }
+        ensureServiceStarted()
+        return taskId
+    }
+
+    internal fun resolveMimeType(rawMime: String?, kind: TaskKind, ext: String): String {
+        val m = rawMime?.trim()?.lowercase()
+        if (!m.isNullOrBlank() && m != "image/*" && m != "image/jpg") {
+            return rawMime.trim()
+        }
+        return when {
             kind == TaskKind.HLS || kind == TaskKind.DASH -> "video/mp4"
-            ext in listOf("jpg", "jpeg", "png", "webp", "gif") -> "image/$ext"
+            ext == "jpg" || ext == "jpeg" -> "image/jpeg"
+            ext == "png" -> "image/png"
+            ext == "webp" -> "image/webp"
+            ext == "gif" -> "image/gif"
+            ext == "m4a" -> "audio/mp4"
+            ext == "mp3" -> "audio/mpeg"
+            ext == "webm" -> "video/webm"
             else -> "video/mp4"
         }
-
-        val task = TaskEntity(
-            id = UUID.randomUUID().toString(),
-            title = title ?: base,
-            url = cleanUrl,
-            audioUrl = item.audioUrl,
-            headers = item.headers,
-            audioHeaders = item.audioHeaders ?: item.headers,
-            fileName = fileName,
-            mimeType = mime,
-            container = ext,
-            kind = kind,
-            platformId = platform.id,
-            coverUrl = coverUrl ?: if (mime.startsWith("image/")) cleanUrl else null,
-            sourceUrl = sourceUrl
-        )
-        engine().enqueue(task)
-        ensureServiceStarted()
-        return task.id
     }
 
     private fun ensureServiceStarted() {

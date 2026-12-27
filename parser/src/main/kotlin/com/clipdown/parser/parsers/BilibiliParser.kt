@@ -114,8 +114,11 @@ class BilibiliParser : PlatformParser {
             headers["Cookie"]?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
         }
         val durl = playData["durl"]?.jsonArray
+        val formatStr = playData.str("format").orEmpty().lowercase()
         durl?.forEachIndexed { i, el ->
             val u = el.jsonObject.str("url") ?: return@forEachIndexed
+            val pathLower = u.substringBefore('?').lowercase()
+            val isMp4 = pathLower.endsWith(".mp4") || formatStr.contains("mp4")
             media += MediaItem(
                 id = "bili-durl-$i",
                 url = u,
@@ -123,8 +126,8 @@ class BilibiliParser : PlatformParser {
                 quality = qualityLabel(playData["quality"]?.jsonPrimitive?.intOrNull),
                 rank = 100 - i,
                 sizeBytes = el.jsonObject["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull(),
-                container = "flv",
-                mimeType = "video/x-flv",
+                container = if (isMp4) "mp4" else "flv",
+                mimeType = if (isMp4) "video/mp4" else "video/x-flv",
                 headers = mediaHeaders,
                 fileNameHint = title
             )
@@ -185,12 +188,15 @@ class BilibiliParser : PlatformParser {
         val keys = runCatching { fetchWbiKeys(ctx, headers) }.getOrNull()
         if (keys.isNullOrBlank()) {
             ctx.log(id, "WBI 密钥获取失败，playurl 将以未签名请求降级")
-            return params.entries.joinToString("&") { "${it.key}=${it.value}" }
+            return params.entries.joinToString("&") { "${it.key}=${urlEncode(it.value)}" }
         }
-        val sorted = params.toSortedMap()
-        val wts = System.currentTimeMillis() / 1000
-        val query = sorted.entries.joinToString("&") { "${it.key}=${urlEncode(it.value)}" } + "&wts=$wts"
-        val wRid = md5(query + keys)
+        return signWbiQuery(params, keys, System.currentTimeMillis() / 1000)
+    }
+
+    internal fun signWbiQuery(params: Map<String, String>, mixinKey: String, wtsSec: Long): String {
+        val sorted = params.toMutableMap().apply { put("wts", wtsSec.toString()) }.toSortedMap()
+        val query = sorted.entries.joinToString("&") { "${it.key}=${urlEncode(it.value)}" }
+        val wRid = md5(query + mixinKey)
         return "$query&w_rid=$wRid"
     }
 
@@ -232,21 +238,23 @@ class BilibiliParser : PlatformParser {
         val sub = wbi.str("sub_url") ?: return null
         val imgKey = img.substringAfterLast('/').substringBefore('.')
         val subKey = sub.substringAfterLast('/').substringBefore('.')
-        if (imgKey.length < 32 || subKey.length < 16) {
-            ctx.log(id, "WBI 密钥长度异常：img=$imgKey sub=$subKey")
+        val combined = imgKey + subKey
+        if (combined.length < 64) {
+            ctx.log(id, "WBI 密钥长度异常：img=${imgKey.length} sub=${subKey.length}")
             return null
         }
-        return mixinKey(imgKey + subKey)
+        return mixinKey(combined)
     }
 
-    private fun mixinKey(raw: String): String {
+    internal fun mixinKey(raw: String): String {
+        // 官方 B 站 WBI MIXIN_KEY_ENC_TAB（64 项，合法索引严格为 0..63）
         val tab = intArrayOf(
-            46, 47, 18, 2, 4, 54, 45, 36, 38, 30, 7, 55, 56, 29, 27, 31, 58, 49, 39, 60,
-            42, 62, 59, 1, 23, 53, 35, 34, 19, 3, 9, 5, 51, 57, 61, 26, 16, 44, 12, 13,
-            64, 63, 22, 10, 21, 0, 24, 28, 17, 50, 8, 15, 20, 32, 43, 25, 33, 41, 11, 40,
-            14, 37, 6, 48
+            46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+            27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+            37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+            22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52
         )
-        return tab.map { raw[it] }.joinToString("").take(32)
+        return tab.filter { it < raw.length }.map { raw[it] }.joinToString("").take(32)
     }
 
     private fun md5(input: String): String =

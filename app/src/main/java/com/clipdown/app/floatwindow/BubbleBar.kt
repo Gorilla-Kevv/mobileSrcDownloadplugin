@@ -313,7 +313,7 @@ private fun AlbumBarBody(
     onDownload: () -> Unit
 ) {
     val result = state.result
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember(state.link.url) { mutableStateOf(false) }
     val allSelected = result.media.isNotEmpty() && state.selectedIndices.size == result.media.size
 
     Column(modifier = Modifier.fillMaxWidth()) {

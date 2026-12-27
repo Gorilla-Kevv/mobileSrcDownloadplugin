@@ -58,7 +58,7 @@ fun UpdateSection() {
                     text = if (downloading) "下载中…" else "下载并安装",
                     modifier = Modifier.weight(1f),
                     enabled = !downloading,
-                    onClick = { scope.launch { UpdateCenter.downloadAndInstall() } }
+                    onClick = { UpdateCenter.startDownloadAndInstall() }
                 )
             }
         }
@@ -150,7 +150,7 @@ fun UpdateLaunchDialog() {
         confirmButton = {
             TextButton(
                 enabled = !downloading,
-                onClick = { scope.launch { UpdateCenter.downloadAndInstall() } }
+                onClick = { UpdateCenter.startDownloadAndInstall() }
             ) {
                 Text(if (downloading) "下载中…" else "立即更新")
             }

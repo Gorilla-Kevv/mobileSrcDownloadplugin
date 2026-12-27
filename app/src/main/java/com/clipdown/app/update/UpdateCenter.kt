@@ -1,11 +1,15 @@
 package com.clipdown.app.update
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.clipdown.app.ClipDownApp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** 更新检查的 UI 状态 */
@@ -29,11 +33,13 @@ sealed interface UpdateUiState {
 /**
  * 更新中心：进程级单例，供「设置页手动检查」与「启动自动检查」共用同一份状态。
  *
- * 状态用 Compose 的 mutableStateOf 承载，任何界面读取都会自动重组。
+ * 状态用 Compose 的 mutableStateOf 承载，所有状态写入均切回主线程，
+ * 下载任务运行在应用级协程作用域，关闭弹窗或切换页面不会中断升级包下载。
  */
 object UpdateCenter {
 
     private var appContext: Context? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     /** 应用启动时在 Application.onCreate 调用一次 */
     fun install(context: Context) {
@@ -57,16 +63,13 @@ object UpdateCenter {
      * 检查更新。
      * @return 有可用更新时返回其 [UpdateInfo]，否则 null
      */
-    suspend fun check(): UpdateInfo? {
+    suspend fun check(): UpdateInfo? = withContext(Dispatchers.Main.immediate) {
         state = UpdateUiState.Checking
-        // 必须在 IO 线程发起：OkHttp 的阻塞调用在主线程会抛 NetworkOnMainThreadException
-        // （曾因此在设置页显示"检查失败：NetworkOnMainThreadException"）
         val result = withContext(Dispatchers.IO) { UpdateRepository.fetch() }
         val info = result.getOrNull()
         state = when {
             result.isFailure -> {
                 val e = result.exceptionOrNull()
-                // 网络异常常见 message 为空（如 ConnectException），回落到异常类名，避免出现"检查失败：检查失败"
                 val reason = e?.message?.takeIf { it.isNotBlank() } ?: e?.javaClass?.simpleName ?: "未知错误"
                 UpdateUiState.Failed(reason)
             }
@@ -74,17 +77,29 @@ object UpdateCenter {
             info.isNewerThan(UpdateRepository.currentVersionCode) -> UpdateUiState.Available(info)
             else -> UpdateUiState.UpToDate(UpdateRepository.currentVersionName)
         }
-        return (state as? UpdateUiState.Available)?.info
+        (state as? UpdateUiState.Available)?.info
+    }
+
+    /** 在应用级作用域内启动下载安装（带防重入守卫，关窗/切页不中断） */
+    fun startDownloadAndInstall() {
+        if (downloading) return
+        val app = runCatching { ClipDownApp.get() }.getOrNull() ?: return
+        app.appScope.launch {
+            downloadAndInstall()
+        }
     }
 
     /** 下载升级包并拉起系统安装器 */
-    suspend fun downloadAndInstall() {
-        val ctx = appContext ?: return
-        val info = (state as? UpdateUiState.Available)?.info ?: return
+    suspend fun downloadAndInstall() = withContext(Dispatchers.Main.immediate) {
+        if (downloading) return@withContext
+        val ctx = appContext ?: return@withContext
+        val info = (state as? UpdateUiState.Available)?.info ?: return@withContext
         downloading = true
         progress = 0f
         try {
-            val apk = ApkInstaller.download(ctx, info) { p -> progress = p }
+            val apk = ApkInstaller.download(ctx, info) { p ->
+                mainHandler.post { progress = p }
+            }
             ApkInstaller.install(ctx, apk)
         } catch (t: Throwable) {
             state = UpdateUiState.Failed(t.message ?: "下载升级包失败")

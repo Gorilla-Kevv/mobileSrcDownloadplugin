@@ -19,10 +19,12 @@ import com.clipdown.downloader.model.TaskEntity
  */
 class DownloadNotifier(private val context: Context) {
 
-    private val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private val nm: NotificationManager? =
+        runCatching { context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager }.getOrNull()
 
     init {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val manager = nm
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager != null) {
             listOf(
                 NotificationChannel(CHANNEL_DOWNLOAD, "下载任务", NotificationManager.IMPORTANCE_LOW).apply {
                     description = "显示下载进度与结果"
@@ -31,7 +33,7 @@ class DownloadNotifier(private val context: Context) {
                 NotificationChannel(CHANNEL_RESULT, "下载完成", NotificationManager.IMPORTANCE_DEFAULT).apply {
                     description = "下载完成或失败提醒"
                 }
-            ).forEach { nm.createNotificationChannel(it) }
+            ).forEach { runCatching { manager.createNotificationChannel(it) } }
         }
     }
 
@@ -71,14 +73,16 @@ class DownloadNotifier(private val context: Context) {
 
     /** 实时刷新前台服务常驻通知 */
     fun updateForeground(activeCount: Int, completedCount: Int = 0, failedCount: Int = 0) {
+        val manager = nm ?: return
         runCatching {
-            nm.notify(FOREGROUND_ID, foregroundNotification(activeCount, completedCount, failedCount))
+            manager.notify(FOREGROUND_ID, foregroundNotification(activeCount, completedCount, failedCount))
         }
     }
 
     /** 移除前台服务常驻通知 */
     fun cancelForeground() {
-        runCatching { nm.cancel(FOREGROUND_ID) }
+        val manager = nm ?: return
+        runCatching { manager.cancel(FOREGROUND_ID) }
     }
 
     private fun getAppLaunchPendingIntent(): PendingIntent? = runCatching {
@@ -92,6 +96,7 @@ class DownloadNotifier(private val context: Context) {
     }.getOrNull()
 
     fun notifyProgress(task: TaskEntity, event: ProgressEvent) {
+        val manager = nm ?: return
         val percent = if (event.totalBytes > 0) (event.downloadedBytes * 100 / event.totalBytes) else 0
         val speed = formatSpeed(event.speedBytesPerSec)
         val intent = getAppLaunchPendingIntent()
@@ -107,11 +112,12 @@ class DownloadNotifier(private val context: Context) {
                 if (intent != null) setContentIntent(intent)
             }
             .build()
-        runCatching { nm.notify(task.id.hashCode(), n) }
+        runCatching { manager.notify(notificationId(task.id), n) }
     }
 
     /** 音视频合并处理中通知（消除 99% 卡顿假象） */
     fun notifyMerging(task: TaskEntity) {
+        val manager = nm ?: return
         val intent = getAppLaunchPendingIntent()
         val n = NotificationCompat.Builder(context, CHANNEL_DOWNLOAD)
             .setSmallIcon(android.R.drawable.stat_sys_download)
@@ -125,10 +131,11 @@ class DownloadNotifier(private val context: Context) {
                 if (intent != null) setContentIntent(intent)
             }
             .build()
-        runCatching { nm.notify(task.id.hashCode(), n) }
+        runCatching { manager.notify(notificationId(task.id), n) }
     }
 
     fun notifyFinished(task: TaskEntity) {
+        val manager = nm ?: return
         // 关键第一步：显式撤销原正在下载进度通知，抹除 CHANNEL_DOWNLOAD 上的 ongoing 标志
         cancel(task.id)
 
@@ -147,11 +154,17 @@ class DownloadNotifier(private val context: Context) {
                 if (intent != null) setContentIntent(intent)
             }
             .build()
-        runCatching { nm.notify(task.id.hashCode(), n) }
+        runCatching { manager.notify(notificationId(task.id), n) }
     }
 
     fun cancel(taskId: String) {
-        runCatching { nm.cancel(taskId.hashCode()) }
+        val manager = nm ?: return
+        runCatching { manager.cancel(notificationId(taskId)) }
+    }
+
+    private fun notificationId(taskId: String): Int {
+        val id = taskId.hashCode()
+        return if (id == FOREGROUND_ID) FOREGROUND_ID + 1 else id
     }
 
     companion object {

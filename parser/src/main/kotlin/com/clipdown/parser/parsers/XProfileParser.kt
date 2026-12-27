@@ -43,7 +43,8 @@ class XProfileParser : ProfileParser {
         ctx: ParseContext,
         pages: Int
     ): ProfileResult {
-        val api = "https://syndication.twitter.com/srv/timeline-profile/screen-name/$handle"
+        val encodedHandle = java.net.URLEncoder.encode(handle, "UTF-8")
+        val api = "https://syndication.twitter.com/srv/timeline-profile/screen-name/$encodedHandle"
         val headers = ctx.headersFor(platform) + mapOf(
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Referer" to "https://twitter.com/"
@@ -93,11 +94,20 @@ class XProfileParser : ProfileParser {
 
         val isLikes = url.contains("/likes")
         val isMedia = url.contains("/media")
+        val filteredList = if (isMedia) {
+            list.filter { it.kind != PostKind.UNKNOWN }.ifEmpty { list }
+        } else list
         val rawName = user.str("name") ?: handle
         val subTitle = when {
             isLikes -> "$rawName 的点赞"
             isMedia -> "$rawName 的媒体"
             else -> rawName
+        }
+
+        val warning = when {
+            isLikes -> "公开时间线接口不支持读取私密点赞，当前显示该账号的公开推文"
+            filteredList.size >= MAX_POSTS -> "公开时间线仅提供最近约 $MAX_POSTS 条"
+            else -> null
         }
 
         return ProfileResult(
@@ -115,9 +125,9 @@ class XProfileParser : ProfileParser {
                 followers = user.int("followers_count"),
                 following = user.int("friends_count")
             ),
-            posts = list,
+            posts = filteredList,
             hasMore = false,
-            warning = if (list.size >= MAX_POSTS) "公开时间线仅提供最近约 $MAX_POSTS 条" else null
+            warning = warning
         )
     }
 

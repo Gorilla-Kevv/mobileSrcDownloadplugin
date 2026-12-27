@@ -7,9 +7,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 锁定「电脑显示二维码、手机扫描确认，电脑主动连接手机」的载荷契约（阶段 91）。
+ * 锁定配对载荷契约：支持 Option B（电脑生成挑战码二维码，手机扫码授权）并兼容旧版 url+pin。
  */
 class PairPayloadTest {
+
+    @Test
+    fun `解析 Option B 挑战码配对载荷`() {
+        val p = PairPayload.parse("clipdown://pair?challenge=a1b2c3d4e5f67890&v=2")
+        assertTrue(p != null && p.isChallengePair)
+        assertEquals("a1b2c3d4e5f67890", p?.challenge)
+        assertNull(p?.mismatchReason("http://192.168.1.8:8765", "123456"))
+    }
+
+    @Test
+    fun `生成并解析 Option B 挑战码载荷`() {
+        val text = PairPayload.buildChallenge("deadbeef01234567")
+        assertEquals("clipdown://pair?challenge=deadbeef01234567&v=2", text)
+        val p = PairPayload.parse(text)
+        assertTrue(p != null && p.isChallengePair)
+        assertEquals("deadbeef01234567", p?.challenge)
+    }
+
+    @Test
+    fun `拒绝非法挑战码`() {
+        assertNull(PairPayload.buildChallenge("short"))
+        assertNull(PairPayload.buildChallenge("invalid spaces!"))
+        assertNull(PairPayload.parse("clipdown://pair?challenge=123&v=2"))
+        assertNull(PairPayload.parse("clipdown://pair?challenge=bad%20token&v=2"))
+    }
 
     @Test
     fun `解析标准配对载荷`() {
@@ -17,6 +42,7 @@ class PairPayloadTest {
         assertEquals("http://192.168.1.108:8765", p?.phoneUrl)
         assertEquals("839201", p?.pin)
         assertEquals("ab12cd34", p?.token)
+        assertFalse(p?.isChallengePair == true)
     }
 
     @Test
@@ -63,7 +89,7 @@ class PairPayloadTest {
     }
 
     @Test
-    fun `缺少 url 拒绝`() {
+    fun `缺少 url 和 challenge 拒绝`() {
         assertNull(PairPayload.parse("clipdown://pair?pin=123456"))
     }
 

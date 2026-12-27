@@ -2,6 +2,7 @@ package com.clipdown.app.clip
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
@@ -9,18 +10,20 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.clipdown.app.BuildConfig
 import com.clipdown.app.data.CookieStore
 import com.clipdown.parser.model.Platform
 import org.json.JSONTokener
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * WebView 渲染抓取：真浏览器栈执行页面（过阿里云 WAF 指纹挑战 / Instagram JS 壳渲染），
  * 页面加载完成后回传 document.outerHTML。阻塞调用，必须在子线程使用。
  *
- * Cookie 注入：把 CookieStore 的网页 Cookie 逐条写入 WebView CookieManager，
- * 使 Instagram / 小红书以登录态渲染页面。
+ * Cookie 注入：严格校验 HTTPS 与精确域名/子域名后，才将 CookieStore 写入 WebView。
  */
 object WebViewHtmlFetcher {
 
@@ -28,27 +31,16 @@ object WebViewHtmlFetcher {
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
-    /**
-     * 移动端 UA。小红书**对桌面 UA 的笔记页一律 302 到 /login（登录墙）**，
-     * 移动端 UA 才直接返回带 SSR 数据（`__INITIAL_STATE__` + `imageList`）的页面。
-     *
-     * 这里刻意用 **Android Chrome** 而非 iPhone Safari：WebView 的 client hints
-     * （Sec-CH-UA / Sec-CH-UA-Platform）本身就报 Android Chrome，UA 与提示不一致
-     * 是典型爬虫特征，实测 iPhone UA 仍被跳登录墙（2026-10 对照）。
-     * 版本号与模拟器 WebView 实际版本（113.0.5672）保持一致。
-     */
     private const val MOBILE_UA =
         "Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Mobile Safari/537.36"
 
     /** 按站点选择 UA：小红书与 Instagram 走移动端，其余保持桌面端 */
     private fun uaFor(url: String): String =
-        if (url.contains("xiaohongshu.com") || url.contains("xhslink.") || url.contains("instagram.com")) MOBILE_UA else DESKTOP_UA
-
-    /** 页面中是否已出现媒体数据的探针（IG React 异步填充后命中） */
-    private const val MEDIA_PRESENT_JS =
-        "(function(){var h=document.documentElement.outerHTML;" +
-            "return h.indexOf('video_url')>-1||h.indexOf('playable_url')>-1||" +
-            "h.indexOf('og:video')>-1||!!document.querySelector('video');})()"
+        if (isHost(url, "xiaohongshu.com") || isHost(url, "xhslink.com") || isHost(url, "instagram.com")) {
+            MOBILE_UA
+        } else {
+            DESKTOP_UA
+        }
 
     /** 平台 → Cookie 作用域名 */
     private val cookieDomains = mapOf(
@@ -56,10 +48,21 @@ object WebViewHtmlFetcher {
         "xiaohongshu.com" to Platform.XIAOHONGSHU
     )
 
+    private fun isHost(url: String, domain: String): Boolean {
+        val host = runCatching { Uri.parse(url).host?.lowercase() }.getOrNull() ?: return false
+        return host == domain || host.endsWith(".$domain")
+    }
+
+    internal fun isHttpsHost(url: String, domain: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = uri.host?.lowercase() ?: return false
+        return host == domain || host.endsWith(".$domain")
+    }
+
     /**
      * @param scrollTimes 页面渲染稳定后再滚到底部的次数（>0 时用于触发"无限滚动"加载更多）
      * @param desktop 强制桌面 UA：小红书**主页**的 SSR/无限滚动 DOM 只在桌面端下发
-     *                （移动端 Web 渲染的 reds-note-card 里根本没有笔记 ID，无法提取）
      */
     fun fetch(
         context: Context,
@@ -70,25 +73,24 @@ object WebViewHtmlFetcher {
     ): String? {
         if (Looper.myLooper() == Looper.getMainLooper()) return null
         android.util.Log.d(TAG, "fetch 开始：$url scrollTimes=$scrollTimes desktop=$desktop")
-        // 滚动加载要额外时间：渲染 timeoutMs + 每轮阶梯扫动约 8s + 滚动后稳定轮询预算
         val budget = timeoutMs + if (scrollTimes > 0) scrollTimes * 8_000L + 20_000L else 0L
         val latch = CountDownLatch(1)
-        var html: String? = null
+        val cancelled = AtomicBoolean(false)
+        val mainHandler = Handler(Looper.getMainLooper())
+        val htmlRef = AtomicReference<String?>(null)
         var polled = false
         var finalUrl: String? = null
         val appContext = context.applicationContext
         var wv: WebView? = null
         var cookieHeader: String? = null
-        Handler(Looper.getMainLooper()).post {
+
+        mainHandler.post {
+            if (cancelled.get()) return@post
             try {
                 cookieHeader = injectCookies(appContext, url)
                 @SuppressLint("SetJavaScriptEnabled")
                 val view = WebView(appContext)
                 wv = view
-                // 必须给一个真实视口：未附加到窗口的 WebView 尺寸为 0，页面里
-                // window.innerHeight / documentElement.clientHeight 都是 0，
-                // 基于视口的 IntersectionObserver 永不触发 → 主页虚拟列表不渲染后续页，
-                // 分页接口也就停在初始预取的那两三页。手动 measure+layout 即可拿到真实视口。
                 val dm = appContext.resources.displayMetrics
                 view.measure(
                     android.view.View.MeasureSpec.makeMeasureSpec(dm.widthPixels, android.view.View.MeasureSpec.EXACTLY),
@@ -99,59 +101,65 @@ object WebViewHtmlFetcher {
                 view.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
-                    blockNetworkImage = true          // 不加载图片，加速出 HTML
+                    blockNetworkImage = true
                     userAgentString = if (desktop) DESKTOP_UA else uaFor(url)
                 }
-                if (url.contains("instagram.com") && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                    WebViewCompat.addDocumentStartJavaScript(view, igDocumentStartHook, setOf(".*"))
+                if (isHttpsHost(url, "instagram.com") && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    runCatching {
+                        WebViewCompat.addDocumentStartJavaScript(
+                            view,
+                            igDocumentStartHook,
+                            setOf("https://*.instagram.com", "https://instagram.com")
+                        )
+                    }.onFailure {
+                        android.util.Log.w(TAG, "addDocumentStartJavaScript 失败：${it.message}")
+                    }
                 }
                 view.webViewClient = object : WebViewClient() {
-                    /**
-                     * 页面 JS 执行前注入 XHR 钩子：小红书主页分页接口带 x-s 签名、App 侧无法重放，
-                     * 但**页面自己会发**并拿到响应——把 `user_posted` 的响应原文暂存到 window.__pages。
-                     * 注意：evaluateJavascript 排在页面脚本之后，onPageStarted 里注入对**首屏**请求太晚，
-                     * 但分页请求是滚动之后才发的，仍然赶得上（另见 startPolling 里的兜底注入）。
-                     */
                     override fun onPageStarted(v: WebView, u: String, favicon: android.graphics.Bitmap?) {
-                        if (u.contains("xiaohongshu.com")) installPageHook(v)
-                        if (u.contains("instagram.com")) installIgHook(v)
+                        if (cancelled.get()) return
+                        if (isHost(u, "xiaohongshu.com")) installPageHook(v)
+                        if (isHost(u, "instagram.com")) installIgHook(v)
                     }
 
                     override fun onPageFinished(v: WebView, u: String) {
+                        if (cancelled.get() || polled) return
                         android.util.Log.d(TAG, "onPageFinished：$u")
-                        startPolling(v) { page ->
-                            if (polled) return@startPolling   // 轮询链可能并发回调，只认第一次收口
-                            if (html == null) {
-                                html = page
-                                finalUrl = v.url      // 落最终 URL：小红书跳首页/登录页时靠它取证
-                                if (scrollTimes > 0) {
-                                    // 需要"加载更多"：继续滚到底部触发无限滚动，再回传更长的页面
-                                    scrollToLoadMore(v, scrollTimes) { more ->
-                                        html = more
+                        startPolling(v, mainHandler, cancelled) { page ->
+                            if (cancelled.get() || polled) return@startPolling
+                            polled = true
+                            htmlRef.set(page)
+                            finalUrl = v.url
+                            if (scrollTimes > 0) {
+                                scrollToLoadMore(v, scrollTimes, mainHandler, cancelled) { more ->
+                                    if (!cancelled.get()) {
+                                        htmlRef.set(more)
                                         latch.countDown()
                                     }
-                                } else {
-                                    latch.countDown()
                                 }
+                            } else {
+                                latch.countDown()
                             }
                         }
                     }
 
-                    override fun onReceivedError(v: WebView, req: android.webkit.WebResourceRequest, err: android.webkit.WebResourceError) {
+                    override fun onReceivedError(
+                        v: WebView,
+                        req: android.webkit.WebResourceRequest,
+                        err: android.webkit.WebResourceError
+                    ) {
                         android.util.Log.d(TAG, "onReceivedError：${req.url} ${err.description}")
                     }
                 }
-                // 主请求带 Cookie 与 Referer（比 CookieManager 时序更可靠），双保险。
-                // Referer 对小红书是必需的自然度信号：缺失时更容易被判定为机器请求
                 val extra = buildMap {
                     if (!cookieHeader.isNullOrBlank()) put("Cookie", cookieHeader!!)
                     put("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-                    if (url.contains("xiaohongshu.com")) put("Referer", "https://www.xiaohongshu.com/")
-                    if (url.contains("instagram.com")) put("Referer", "https://www.instagram.com/")
+                    if (isHttpsHost(url, "xiaohongshu.com")) put("Referer", "https://www.xiaohongshu.com/")
+                    if (isHttpsHost(url, "instagram.com")) put("Referer", "https://www.instagram.com/")
                 }
                 view.loadUrl(url, extra)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    if (latch.count != 0L) {
+                mainHandler.postDelayed({
+                    if (!cancelled.get() && latch.count != 0L) {
                         android.util.Log.d(TAG, "fetch 超时")
                         latch.countDown()
                     }
@@ -162,40 +170,46 @@ object WebViewHtmlFetcher {
             }
         }
         latch.await(budget + 3000, TimeUnit.MILLISECONDS)
-        wv?.let { v -> Handler(Looper.getMainLooper()).post { v.destroy() } }
+        cancelled.set(true)
+        mainHandler.post {
+            mainHandler.removeCallbacksAndMessages(null)
+            wv?.let { v ->
+                runCatching {
+                    v.stopLoading()
+                    v.destroy()
+                }
+            }
+            wv = null
+        }
+        val html = htmlRef.get()
         android.util.Log.d(TAG, "fetch 结束：html=${html?.length ?: "null"} finalUrl=$finalUrl")
-        // 调试落盘：保留最后一次渲染页，供 adb pull 分析（应用私有外部目录，无需存储权限）
-        html?.let { page ->
-            runCatching {
-                val dir = appContext.getExternalFilesDir(null) ?: return@let
-                java.io.File(dir, "debug_last_page.html").writeText(page)
+        if (BuildConfig.DEBUG) {
+            html?.let { page ->
+                runCatching {
+                    val dir = appContext.getExternalFilesDir(null) ?: return@let
+                    java.io.File(dir, "debug_last_page.html").writeText(page)
+                }
             }
         }
         return html
     }
 
-    /**
-     * 独立于页面回调的无状态轮询：每 2.5s 直接抓 outerHTML，命中媒体标记即回调。
-     *
-     * 修复（小红书链路实测）：原实现**只在命中视频标记时才回调**，
-     * 而小红书图集页根本没有视频标记（媒体在 `__INITIAL_STATE__` 的 imageList 里），
-     * 于是必然白等 40s 超时、html=null，再退回被阿里云 WAF 拦掉的 OkHttp → 图集永远解析失败。
-     * 现在改为三种收口：
-     *  1. 命中媒体标记 —— 立即返回（IG 视频页原路径不变）
-     *  2. 页面长度连续两次不再变化 —— 判定已渲染稳定，提前返回（省掉几十秒干等）
-     *  3. 兜底：最后一次轮询无论如何都把当前页面交出去，不再丢弃
-     */
-    private fun startPolling(v: WebView, onResult: (String) -> Unit) {
-        val h = Handler(Looper.getMainLooper())
+    private fun startPolling(
+        v: WebView,
+        h: Handler,
+        cancelled: AtomicBoolean,
+        onResult: (String) -> Unit
+    ) {
         val task = object : Runnable {
             var attempt = 0
             var lastLen = -1
             var stable = 0
             override fun run() {
+                if (cancelled.get()) return
                 attempt++
                 val curUrl = v.url ?: ""
-                val isIg = curUrl.contains("instagram.com")
-                val isXhs = curUrl.contains("xiaohongshu.com")
+                val isIg = isHost(curUrl, "instagram.com")
+                val isXhs = isHost(curUrl, "xiaohongshu.com")
                 if (isIg) installIgHook(v)
                 val isReel = curUrl.contains("/reel/", ignoreCase = true) || curUrl.contains("/reels/", ignoreCase = true)
                 val js = if (isIg) {
@@ -204,11 +218,10 @@ object WebViewHtmlFetcher {
                     "document.documentElement.outerHTML"
                 }
                 v.evaluateJavascript(js) { raw ->
+                    if (cancelled.get()) return@evaluateJavascript
                     val page = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
                     if (page != null) {
                         val hasMedia = when {
-                            // 小红书图集页没有 <video>/og:video，媒体只在 SSR 的 imageList /
-                            // noteDetailMap 里；旧探针不认这两个标记，图集页必然白等到超时。
                             isXhs -> page.contains("\"imageList\"") || page.contains("noteDetailMap")
                             isReel -> page.contains("video_versions") || page.contains("video_url") ||
                                 page.contains("playable_url") || page.contains("browser_native") ||
@@ -230,7 +243,6 @@ object WebViewHtmlFetcher {
                                 onResult(page)
                                 return@evaluateJavascript
                             }
-                            // 已渲染稳定（长度不再变化）→ 提前收口，不再死等超时
                             stable >= 2 && attempt >= 3 -> {
                                 android.util.Log.d(TAG, "页面已稳定，提前返回渲染结果")
                                 onResult(page)
@@ -238,8 +250,10 @@ object WebViewHtmlFetcher {
                             }
                         }
                     }
-                    if (attempt <= 14) h.postDelayed(this, 2500)
-                    else page?.let { onResult(it) }   // 兜底：超时前把最后一次页面交出去
+                    if (!cancelled.get()) {
+                        if (attempt <= 14) h.postDelayed(this, 2500)
+                        else page?.let { onResult(it) }
+                    }
                 }
             }
         }
@@ -341,28 +355,25 @@ if(window.fetch){var original=window.fetch;window.fetch=function(){var args=argu
         ) {}
     }
 
-    /**
-     * 反复把 window 滚到底触发页面的无限滚动，回传 `渲染 DOM + 分页接口响应`。
-     *
-     * 小红书等平台的主页分页接口带 `x-s` 签名，App 侧无法重放；但**页面自己的 JS 能签名**。
-     * 由于列表是虚拟滚动的（DOM 里始终只有约 30 张卡片），单看渲染结果拿不到后续页，
-     * 因此用注入钩子把 `user_posted` 的响应原文（`<<<XHS_PAGES>>>` 分隔）一并回传，
-     * 解析器优先吃接口 JSON，DOM 只作兜底。
-     */
-    private fun scrollToLoadMore(v: WebView, times: Int, onDone: (String) -> Unit) {
-        val h = Handler(Looper.getMainLooper())
+    private fun scrollToLoadMore(
+        v: WebView,
+        times: Int,
+        h: Handler,
+        cancelled: AtomicBoolean,
+        onDone: (String) -> Unit
+    ) {
         var i = 0
         val SEP = "<<<XHS_PAGES>>>"
 
         fun eval(js: String, cb: (String?) -> Unit) {
+            if (cancelled.get()) return
             v.evaluateJavascript(js) { raw ->
+                if (cancelled.get()) return@evaluateJavascript
                 cb(runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull())
             }
         }
 
         fun grab() {
-            // 分页响应必须走 JSON 编码回传：若把它写进 DOM 再取 outerHTML，
-            // HTML 序列化会把引号变成 &quot;，接口 JSON 就废了
             eval(
                 "document.documentElement.outerHTML + '$SEP' + JSON.stringify(JSON.stringify(window.__pages||[]))"
             ) { page ->
@@ -371,19 +382,12 @@ if(window.fetch){var original=window.fetch;window.fetch=function(){var args=argu
             }
         }
 
-        /**
-         * 阶梯式把 **window** 滚到底（顶 → 1/3 → 2/3 → 底）。
-         *
-         * 关键：拿到真实视口后**不能再给容器强制 maxHeight**——那样滚动模型就从
-         * "整页 window 滚动"变成"容器内滚"，而页面自己的无限滚动监听挂在 window 上，
-         * 结果一页都不会再请求（实测视口修好后 pages 反而从 3 掉到 1）。
-         * 让容器保持自然高度、滚 window，才与真实浏览器一致。
-         */
         fun scrollRound(done: () -> Unit) {
-            // 分页请求由本次滚动触发，钩子必须在滚动前就位（onPageStarted 那次可能太晚，幂等补注入）
+            if (cancelled.get()) return
             installPageHook(v)
 
             fun rung(frac: String, label: String, next: () -> Unit) {
+                if (cancelled.get()) return
                 eval(
                     "(function(){try{" +
                         "var de=document.documentElement;" +
@@ -395,7 +399,7 @@ if(window.fetch){var original=window.fetch;window.fetch=function(){var args=argu
                         "}catch(e){return 'ERR:'+e.message;}})()"
                 ) { info ->
                     android.util.Log.d(TAG, "滚动 $i/$times [$info]")
-                    h.postDelayed(next, 1200)
+                    if (!cancelled.get()) h.postDelayed(next, 1200)
                 }
             }
             rung("0", "顶") {
@@ -408,44 +412,43 @@ if(window.fetch){var original=window.fetch;window.fetch=function(){var args=argu
         }
 
         fun step() {
+            if (cancelled.get()) return
             if (i++ >= times) {
-                // 新数据是异步到达的：轮询到「分页响应数」连续两次不再增长再收口
                 var attempt = 0
                 var lastPages = -1
                 var stable = 0
                 val poll = object : Runnable {
                     override fun run() {
+                        if (cancelled.get()) return
                         attempt++
                         eval("String((window.__pages||[]).length)") { n ->
                             val pages = n?.toIntOrNull() ?: 0
                             stable = if (pages == lastPages) stable + 1 else 0
                             lastPages = pages
                             android.util.Log.d(TAG, "滚动后轮询 $attempt：pages=$pages stable=$stable")
-                            // 注意：evaluateJavascript 对数字返回不带引号的字面量，
-                            // 必须 String() 包一层，否则 as? String 恒为 null → 轮询形同虚设、提前收口
                             if ((stable >= 2 && attempt >= 4) || attempt >= 14) grab()
-                            else h.postDelayed(this, 2500)
+                            else if (!cancelled.get()) h.postDelayed(this, 2500)
                         }
                     }
                 }
                 h.postDelayed(poll, 2500)
                 return
             }
-            scrollRound { h.postDelayed({ step() }, 2500) }
+            scrollRound { if (!cancelled.get()) h.postDelayed({ step() }, 2500) }
         }
         step()
     }
 
-    /** 返回拼好的 Cookie 请求头（同时写入 CookieManager 供页面内 XHR 使用） */
+    /** 仅在严格匹配 HTTPS 目标主机或其子域名时才注入 Cookie，杜绝子串伪造域名泄漏登录态 */
     private fun injectCookies(context: Context, url: String): String? {
         val cm = CookieManager.getInstance()
         var header: String? = null
         cookieDomains.forEach { (domain, platform) ->
-            if (!url.contains(domain)) return@forEach
+            if (!isHttpsHost(url, domain)) return@forEach
             val cookie = CookieStore.get(context, platform) ?: return@forEach
             header = cookie
             cookie.split(';').map { it.trim() }.filter { it.contains('=') }.forEach { pair ->
-                cm.setCookie("https://$domain/", "$pair; Path=/; Domain=$domain")
+                cm.setCookie("https://$domain/", "$pair; Path=/; Domain=$domain; Secure")
             }
         }
         cm.flush()

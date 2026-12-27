@@ -56,7 +56,12 @@ class RemoteResolver(
             if (config.remoteToken.isNotBlank()) put("Authorization", "Api-Key ${config.remoteToken}")
         }
 
-        val resp = runCatching { http.post("$endpoint/api/json", body, headers) }.getOrNull() ?: return null
+        // 优先尝试 Cobalt v10（POST /），失败再降级至 legacy Cobalt v7（POST /api/json）
+        val resp = runCatching { http.post("$endpoint/", body, headers) }
+            .getOrNull()
+            ?.takeIf { it.isSuccessful && !it.body.isNullOrBlank() && it.body.trimStart().startsWith("{") }
+            ?: runCatching { http.post("$endpoint/api/json", body, headers) }.getOrNull()
+            ?: return null
         if (!resp.isSuccessful || resp.body.isNullOrBlank()) return null
 
         return runCatching { toResult(resp.body!!, url, platform) }.getOrNull()
@@ -68,7 +73,7 @@ class RemoteResolver(
 
         val urls = mutableListOf<Pair<String, MediaKind>>()
         when (status) {
-            "stream", "redirect" -> {
+            "tunnel", "stream", "redirect" -> {
                 root["url"]?.jsonPrimitive?.contentOrNull?.let { urls += it to MediaKind.VIDEO }
             }
             "picker" -> {
@@ -84,7 +89,9 @@ class RemoteResolver(
                 resolverId = "remote",
                 sourceUrl = sourceUrl,
                 source = ParseSource.REMOTE,
-                warning = root["text"]?.jsonPrimitive?.contentOrNull ?: "远端解析服务返回错误"
+                warning = root["text"]?.jsonPrimitive?.contentOrNull
+                    ?: root["error"]?.jsonObject?.get("code")?.jsonPrimitive?.contentOrNull
+                    ?: "远端解析服务返回错误"
             )
         }
 
@@ -95,7 +102,7 @@ class RemoteResolver(
                 kind = kind,
                 quality = "远端解析",
                 rank = urls.size - index,
-                container = guessContainer(u)
+                container = guessContainer(u, kind)
             )
         }
 
@@ -109,9 +116,15 @@ class RemoteResolver(
         )
     }
 
-    private fun guessContainer(u: String): String {
-        val clean = u.substringBefore('?')
-        val ext = clean.substringAfterLast('.', "")
-        return if (ext.length in 3..4) ext else "mp4"
+    private fun guessContainer(u: String, kind: MediaKind = MediaKind.VIDEO): String {
+        val clean = u.substringBefore('#').substringBefore('?')
+        val lastSeg = clean.substringAfterLast('/')
+        val ext = if (lastSeg.contains('.')) lastSeg.substringAfterLast('.').lowercase() else ""
+        if (ext.length in 2..4 && ext.all { it.isLetterOrDigit() }) return ext
+        return when (kind) {
+            MediaKind.IMAGE -> "jpg"
+            MediaKind.AUDIO -> "mp3"
+            else -> "mp4"
+        }
     }
 }

@@ -48,7 +48,8 @@ data class M3u8Playlist(
     val targetDuration: Int = 0,
     val initSegmentUri: String? = null,
     val endList: Boolean = false,
-    val version: Int = 0
+    val version: Int = 0,
+    val mediaSequence: Int = 0
 ) {
     val totalDurationSec: Double get() = segments.sumOf { it.durationSec }
 }
@@ -75,6 +76,8 @@ object M3u8Parser {
         var targetDuration = 0
         var endList = false
         var version = 0
+        var mediaSequence = 0
+        var lastByteRangeEnd = 0L
 
         for (line in lines) {
             when {
@@ -85,6 +88,9 @@ object M3u8Parser {
 
                 line.startsWith("#EXT-X-TARGETDURATION:") ->
                     targetDuration = line.substringAfter(':').trim().toIntOrNull() ?: 0
+
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:") ->
+                    mediaSequence = line.substringAfter(':').trim().toIntOrNull() ?: 0
 
                 line.startsWith("#EXT-X-ENDLIST") -> endList = true
 
@@ -106,8 +112,13 @@ object M3u8Parser {
                 line.startsWith("#EXT-X-BYTERANGE:") -> {
                     val v = line.substringAfter(':').trim()
                     val len = v.substringBefore('@').toLongOrNull()
-                    val off = v.substringAfter('@', "").toLongOrNull()
-                    pendingByteRange = if (len != null && off != null) len to off else null
+                    val off = if (v.contains('@')) v.substringAfter('@').toLongOrNull() else lastByteRangeEnd
+                    if (len != null && off != null) {
+                        pendingByteRange = len to off
+                        lastByteRangeEnd = off + len
+                    } else {
+                        pendingByteRange = null
+                    }
                 }
 
                 line.startsWith("#EXT-X-DISCONTINUITY") -> pendingDiscontinuity = true
@@ -156,7 +167,8 @@ object M3u8Parser {
             targetDuration = targetDuration,
             initSegmentUri = initUri,
             endList = endList,
-            version = version
+            version = version,
+            mediaSequence = mediaSequence
         )
     }
 
@@ -165,26 +177,35 @@ object M3u8Parser {
         list.variants.getOrNull(index) ?: list.variants.firstOrNull()
 
     private fun attr(attrs: String, key: String): String? =
-        Regex("""${key}=("[^"]*"|[^,]*)""").find(attrs)?.groupValues?.getOrNull(1)?.trim('"')
+        parseAttrs(attrs)[key]
 
     private fun parseAttrs(s: String): Map<String, String> {
         val out = mutableMapOf<String, String>()
-        Regex("""([A-Z0-9\-]+)=("[^"]*"|[^,]*)""").findAll(s).forEach {
+        Regex("""(?:^|,)\s*([A-Z0-9\-]+)=("[^"]*"|[^,]*)""").findAll(s).forEach {
             out[it.groupValues[1]] = it.groupValues[2].trim('"')
         }
         return out
     }
 
     fun resolve(base: String, uri: String): String {
-        if (uri.startsWith("http://") || uri.startsWith("https://")) return uri
+        val trimmed = uri.trim()
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
+        runCatching {
+            val baseUri = java.net.URI(base)
+            return baseUri.resolve(trimmed).toString()
+        }
         val basePath = base.substringBefore('?')
         return when {
-            uri.startsWith("/") -> {
-                val m = Regex("""^(https?://[^/]+)""").find(basePath)?.groupValues?.getOrNull(1)
-                    ?: return uri
-                m + uri
+            trimmed.startsWith("//") -> {
+                val scheme = basePath.substringBefore("://", "https")
+                "$scheme:$trimmed"
             }
-            else -> basePath.substringBeforeLast('/') + "/" + uri
+            trimmed.startsWith("/") -> {
+                val m = Regex("""^(https?://[^/]+)""").find(basePath)?.groupValues?.getOrNull(1)
+                    ?: return trimmed
+                m + trimmed
+            }
+            else -> basePath.substringBeforeLast('/') + "/" + trimmed
         }
     }
 }

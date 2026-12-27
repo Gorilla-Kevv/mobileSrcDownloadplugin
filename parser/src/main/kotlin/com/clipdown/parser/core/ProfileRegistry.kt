@@ -2,6 +2,7 @@ package com.clipdown.parser.core
 
 import com.clipdown.parser.model.Platform
 import com.clipdown.parser.spi.ProfileParser
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * 主页解析器注册表（可插拔 SPI）。
@@ -11,12 +12,14 @@ import com.clipdown.parser.spi.ProfileParser
  */
 object ProfileRegistry {
 
-    private val parsers = mutableListOf<ProfileParser>()
+    private val parsers = CopyOnWriteArrayList<ProfileParser>()
+    private val writeLock = Any()
 
     fun register(parser: ProfileParser) {
-        synchronized(parsers) {
-            parsers.removeAll { it.id == parser.id }
-            parsers.add(parser)
+        synchronized(writeLock) {
+            val next = parsers.filterNot { it.id == parser.id } + parser
+            parsers.clear()
+            parsers.addAll(next)
         }
     }
 
@@ -35,5 +38,5 @@ object ProfileRegistry {
 
     fun all(): List<ProfileParser> = parsers.toList()
 
-    fun clear() = synchronized(parsers) { parsers.clear() }
+    fun clear() = synchronized(writeLock) { parsers.clear() }
 }

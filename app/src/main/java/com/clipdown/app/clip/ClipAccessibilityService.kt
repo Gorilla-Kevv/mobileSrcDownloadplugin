@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -46,7 +47,19 @@ class ClipAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        FloatingWindowService.tryStart(this)
+        FloatingWindowService.tryStartIfEnabled(this)
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        scanJob?.cancel()
+        scope.cancel()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        scanJob?.cancel()
+        scope.cancel()
+        super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -111,7 +124,7 @@ class ClipAccessibilityService : AccessibilityService() {
         // 通道三：窗口可见文本逐节点扫描（地址栏 / Chrome 复制气泡等场景）
         val root = rootInActiveWindow ?: return
         runCatching {
-            val hit = walkForUrl(root, 0)
+            val hit = walkForUrl(root, 0, intArrayOf(0))
             if (hit != null) {
                 LinkCenter.submitUrl(
                     url = hit.first,
@@ -123,13 +136,14 @@ class ClipAccessibilityService : AccessibilityService() {
             }
             // 通道四：Instagram 等应用用 Snackbar（而非 Toast）提示"已复制"，
             // 不产生通知事件。检测窗口内的短促复制提示文本，命中即借道读剪贴板。
-            if (walkHasCopyHint(root, 0)) borrowForClipboard()
+            if (walkHasCopyHint(root, 0, intArrayOf(0))) borrowForClipboard()
         }
     }
 
-    /** 深度优先扫描节点文本，命中受支持链接立即返回 */
-    private fun walkForUrl(node: AccessibilityNodeInfo?, depth: Int): Pair<String, Platform>? {
-        if (node == null || depth > MAX_DEPTH) return null
+    /** 深度优先扫描节点文本，命中受支持链接立即返回（带总节点预算上限防浏览器深树卡顿） */
+    private fun walkForUrl(node: AccessibilityNodeInfo?, depth: Int, visited: IntArray): Pair<String, Platform>? {
+        if (node == null || depth > MAX_DEPTH || visited[0] >= MAX_NODES) return null
+        visited[0]++
         val own = buildString {
             node.text?.let { append(it) }
             node.contentDescription?.let { append(' '); append(it) }
@@ -144,8 +158,9 @@ class ClipAccessibilityService : AccessibilityService() {
             }
         }
         for (i in 0 until node.childCount) {
+            if (visited[0] >= MAX_NODES) break
             val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-            walkForUrl(child, depth + 1)?.let { return it }
+            walkForUrl(child, depth + 1, visited)?.let { return it }
         }
         return null
     }
@@ -159,19 +174,22 @@ class ClipAccessibilityService : AccessibilityService() {
     }
 
     /** 是否存在短促的"已复制"提示节点（Snackbar/横幅，长度受限以避免误伤正文） */
-    private fun walkHasCopyHint(node: AccessibilityNodeInfo?, depth: Int): Boolean {
-        if (node == null || depth > MAX_DEPTH) return false
+    private fun walkHasCopyHint(node: AccessibilityNodeInfo?, depth: Int, visited: IntArray): Boolean {
+        if (node == null || depth > MAX_DEPTH || visited[0] >= MAX_NODES) return false
+        visited[0]++
         val own = node.text?.toString().orEmpty()
         if (own.length <= COPY_HINT_MAX_LEN && COPY_HINT_REGEX.containsMatchIn(own)) return true
         for (i in 0 until node.childCount) {
+            if (visited[0] >= MAX_NODES) break
             val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-            if (walkHasCopyHint(child, depth + 1)) return true
+            if (walkHasCopyHint(child, depth + 1, visited)) return true
         }
         return false
     }
 
     companion object {
         private const val MAX_DEPTH = 12
+        private const val MAX_NODES = 150
         private const val SCAN_QUIET_MS = 350L
         private const val BORROW_COOLDOWN_MS = 5_000L
         private const val COPY_HINT_MAX_LEN = 24

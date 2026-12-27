@@ -112,25 +112,37 @@ class SettingsRepository(private val context: Context) {
         return p[Keys.POPUP_AUTO_DISMISS] ?: 15_000
     }
 
-    /** 供 Application / Service 在启动时同步读取一次配置快照 */
-    suspend fun snapshot(): SettingsSnapshot = SettingsSnapshot(
-        floatEnabled = context.settingsDataStore.data.map { it[Keys.FLOAT_ENABLED] ?: true }.first(),
-        remoteEnabled = context.settingsDataStore.data.map { it[Keys.REMOTE_ENABLED] ?: false }.first(),
-        remoteEndpoint = context.settingsDataStore.data.map { it[Keys.REMOTE_ENDPOINT] ?: DEFAULT_REMOTE }.first(),
-        remoteToken = context.settingsDataStore.data.map { it[Keys.REMOTE_TOKEN] ?: "" }.first(),
-        enabledPlatforms = parsePlatforms(context.settingsDataStore.data.map { it[Keys.ENABLED_PLATFORMS] }.first()),
-        maxConcurrent = context.settingsDataStore.data.map { it[Keys.MAX_CONCURRENT] ?: 3 }.first(),
-        wifiOnly = context.settingsDataStore.data.map { it[Keys.WIFI_ONLY] ?: false }.first(),
-        saveToAlbum = context.settingsDataStore.data.map { it[Keys.SAVE_ALBUM] ?: true }.first(),
-        saveSubDir = context.settingsDataStore.data.map { it[Keys.SAVE_SUB_DIR] ?: "" }.first()
+    /** 合并解析内核配置流（避免多次单独读取或主线程 runBlocking） */
+    val parserConfigFlow: Flow<ParserConfig> = context.settingsDataStore.data.map { p ->
+        parserConfigFrom(p)
+    }
+
+    /** 供 Application / Service 在启动时单次读取配置快照 */
+    suspend fun snapshot(): SettingsSnapshot {
+        val p = context.settingsDataStore.data.first()
+        return SettingsSnapshot(
+            floatEnabled = p[Keys.FLOAT_ENABLED] ?: true,
+            remoteEnabled = p[Keys.REMOTE_ENABLED] ?: false,
+            remoteEndpoint = p[Keys.REMOTE_ENDPOINT] ?: DEFAULT_REMOTE,
+            remoteToken = p[Keys.REMOTE_TOKEN] ?: "",
+            enabledPlatforms = parsePlatforms(p[Keys.ENABLED_PLATFORMS]),
+            maxConcurrent = p[Keys.MAX_CONCURRENT] ?: 3,
+            wifiOnly = p[Keys.WIFI_ONLY] ?: false,
+            saveToAlbum = p[Keys.SAVE_ALBUM] ?: true,
+            saveSubDir = p[Keys.SAVE_SUB_DIR] ?: ""
+        )
+    }
+
+    fun parserConfigFrom(p: Preferences): ParserConfig = ParserConfig(
+        remoteEndpoint = p[Keys.REMOTE_ENDPOINT] ?: DEFAULT_REMOTE,
+        remoteEnabled = p[Keys.REMOTE_ENABLED] ?: false,
+        remoteToken = p[Keys.REMOTE_TOKEN] ?: "",
+        enabledPlatforms = parsePlatforms(p[Keys.ENABLED_PLATFORMS])
     )
 
-    fun parserConfig(): ParserConfig = ParserConfig(
-        remoteEndpoint = runCatching { kotlinx.coroutines.runBlocking { remoteEndpoint.first() } }.getOrDefault(DEFAULT_REMOTE),
-        remoteEnabled = runCatching { kotlinx.coroutines.runBlocking { remoteEnabled.first() } }.getOrDefault(false),
-        remoteToken = runCatching { kotlinx.coroutines.runBlocking { remoteToken.first() } }.getOrDefault(""),
-        enabledPlatforms = runCatching { kotlinx.coroutines.runBlocking { enabledPlatforms.first() } }.getOrDefault(emptySet())
-    )
+    fun parserConfig(): ParserConfig = runCatching {
+        kotlinx.coroutines.runBlocking { parserConfigFlow.first() }
+    }.getOrElse { ParserConfig(remoteEndpoint = DEFAULT_REMOTE) }
 
     private suspend fun edit(action: suspend (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
         context.settingsDataStore.edit(action)

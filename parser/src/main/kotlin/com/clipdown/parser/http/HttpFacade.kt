@@ -1,10 +1,13 @@
 package com.clipdown.parser.http
 
+import com.clipdown.parser.core.UrlUtil
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.net.URI
 import java.util.concurrent.TimeUnit
 
 /** 轻量 HTTP 结果封装，屏蔽底层实现，便于测试替换 */
@@ -71,10 +74,22 @@ class OkHttpFacade(
         .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
         .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
         .callTimeout(readTimeoutMs + connectTimeoutMs, TimeUnit.MILLISECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .retryOnConnectionFailure(true)
         .build()
+
+    /** 复用底层连接池与线程池，仅更新超时配置 */
+    fun withTimeouts(connectTimeoutMs: Long, readTimeoutMs: Long): OkHttpFacade {
+        val updated = client.newBuilder()
+            .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(readTimeoutMs + connectTimeoutMs, TimeUnit.MILLISECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        return OkHttpFacade(connectTimeoutMs, readTimeoutMs, updated)
+    }
 
     override fun get(url: String, headers: Map<String, String>, followRedirects: Boolean): HttpResponse {
         return executeGet(client, url, headers, followRedirects)
@@ -90,6 +105,8 @@ class OkHttpFacade(
             .callTimeout(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
             .connectTimeout(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
             .readTimeout(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
         return executeGet(bounded, url, headers, followRedirects)
     }
@@ -100,14 +117,52 @@ class OkHttpFacade(
         headers: Map<String, String>,
         followRedirects: Boolean
     ): HttpResponse {
-        val req = Request.Builder()
-            .url(url)
-            .apply { headers.forEach { (k, v) -> header(k, v) } }
-            .get()
+        val noRedirectClient = target.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
-        val c = if (followRedirects) target else target.newBuilder().followRedirects(false).build()
-        return c.newCall(req).execute().use { resp ->
-            HttpResponse(resp.code, runCatching { resp.body?.string() }.getOrNull(), resp.headers, resp.request.url.toString())
+
+        var currentUrl = url
+        var currentHeaders = headers
+        var hops = 0
+
+        while (true) {
+            val req = Request.Builder()
+                .url(currentUrl)
+                .apply { currentHeaders.forEach { (k, v) -> header(k, v) } }
+                .get()
+                .build()
+
+            noRedirectClient.newCall(req).execute().use { resp ->
+                val isRedirect = resp.code in setOf(301, 302, 303, 307, 308)
+                val location = resp.header("Location")
+                if (!followRedirects || !isRedirect || location.isNullOrBlank() || hops >= MAX_REDIRECT_HOPS) {
+                    return HttpResponse(
+                        resp.code,
+                        runCatching { resp.body?.string() }.getOrNull(),
+                        resp.headers,
+                        resp.request.url.toString()
+                    )
+                }
+
+                val nextUrl = runCatching { URI(currentUrl).resolve(location.trim()).toString() }
+                    .getOrNull() ?: throw IOException("无效的重定向地址: $location")
+                if (!UrlUtil.isSafeExternalUrl(nextUrl)) {
+                    throw IOException("拒绝重定向到不安全地址: $nextUrl")
+                }
+
+                // 跨域名重定向时剥离敏感鉴权头（Cookie / Authorization），防止凭据泄露给第三方
+                val prevHost = UrlUtil.hostOf(currentUrl)
+                val nextHost = UrlUtil.hostOf(nextUrl)
+                if (!prevHost.equals(nextHost, ignoreCase = true)) {
+                    currentHeaders = currentHeaders.filterKeys { k ->
+                        !k.equals("Cookie", ignoreCase = true) &&
+                            !k.equals("Authorization", ignoreCase = true)
+                    }
+                }
+                currentUrl = nextUrl
+                hops++
+            }
         }
     }
 
@@ -134,13 +189,21 @@ class OkHttpFacade(
     }
 
     override fun head(url: String, headers: Map<String, String>): HttpResponse {
+        val noRedirectClient = client.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
         val req = Request.Builder()
             .url(url)
             .apply { headers.forEach { (k, v) -> header(k, v) } }
             .head()
             .build()
-        return client.newCall(req).execute().use { resp ->
+        return noRedirectClient.newCall(req).execute().use { resp ->
             HttpResponse(resp.code, null, resp.headers, resp.request.url.toString())
         }
+    }
+
+    private companion object {
+        const val MAX_REDIRECT_HOPS = 10
     }
 }

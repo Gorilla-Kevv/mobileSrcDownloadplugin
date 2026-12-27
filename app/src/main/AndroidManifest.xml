@@ -9,11 +9,11 @@
 
     <!-- 悬浮窗：应用核心交互形态 -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <uses-permission android:name="android.permission.SYSTEM_OVERLAY_WINDOW" />
 
-    <!-- 前台服务：下载任务与剪贴板守护 -->
+    <!-- 前台服务：下载任务、剪贴板悬浮窗与局域网同步守护 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- 存储：Android 10+ 使用分区存储，低版本保留传统权限 -->
@@ -42,7 +42,7 @@
 
     <application
         android:name=".ClipDownApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
@@ -125,7 +125,22 @@
             android:name=".floatwindow.FloatingWindowService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating overlay bubble for instant clipboard link detection and download status" />
+        </service>
+
+        <!-- 跨端局域网同步前台守护服务 -->
+        <service
+            android:name=".sync.SyncForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local LAN HTTP server for cross-device cookie and task sync" />
+        </service>
 
         <!-- 下载引擎宿主 -->
         <service

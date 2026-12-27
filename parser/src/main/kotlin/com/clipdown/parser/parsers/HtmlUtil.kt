@@ -69,17 +69,18 @@ object HtmlUtil {
             else -> return null
         }
         var depth = 0
-        var inStr = false
+        var quote: Char? = null
         var escapedChar = false
         val end = i
         for (p in i until html.length) {
             val c = html[p]
             when {
                 escapedChar -> escapedChar = false
-                c == '\\' && inStr -> escapedChar = true
-                c == '"' -> inStr = !inStr
-                !inStr && c == open -> depth++
-                !inStr && c == close -> {
+                c == '\\' && quote != null -> escapedChar = true
+                quote != null -> if (c == quote) quote = null
+                c == '"' || c == '\'' -> quote = c
+                c == open -> depth++
+                c == close -> {
                     depth--
                     if (depth == 0) return html.substring(end, p + 1)
                 }
@@ -124,24 +125,72 @@ object HtmlUtil {
         .replace("\\/", "/")
 
     /**
-     * JSON 字符串反转义。
+     * 单遍逐字符 JSON 字符串反转义。
      *
-     * IG 页面是 JSON-in-JS 双重编码：`\/` 在源码里写作 `\\/`、`%` 写作 `\\u0025`。
-     * 先把字面反斜杠序列 `\\` 还原为 `\`（相当于 JS 层解码，把双重形态降为单层），
-     * 再做常规 JSON 解码（\uXXXX / \/）即可一次还原干净——
-     * 修复 9：此前只做单层，video_versions 的 URL 带着 `\\/` 字面反斜杠进了下载器（403 根因，
-     * 图片走 kotlinx 标准解码不受影响所以一直正常）。
+     * 同时兼容标准单层转义（`\/`、`\n`、`\"`、`\uXXXX`）以及 IG 页面常见的 JSON-in-JS 双重编码
+     * （`\\/`、`\\u0025`、`\\n`、`\\"`），同时避免多遍 replace 把字面 `\\\\n` 错改成换行。
      */
-    fun String.unescapeJson(): String = this
-        .replace("\\\\", "\\")
-        .replace(Regex("""\\u([0-9a-fA-F]{4})""")) { it.groupValues[1].toInt(16).toChar().toString() }
-        .replace("\\/", "/")
-        // 常规 JSON 字符串转义：不还原会让标题/正文里带出字面的 \" \n（曾导致标题显示为"…坦承\"…"）
-        .replace("\\n", "\n")
-        .replace("\\r", "\r")
-        .replace("\\t", "\t")
-        .replace("\\b", "\b")
-        .replace("\\f", "\u000C")
-        .replace("\\\"", "\"")
-        .replace("&amp;", "&")
+    fun String.unescapeJson(): String {
+        val sb = StringBuilder(length)
+        var i = 0
+        while (i < length) {
+            val c = this[i]
+            if (c == '\\' && i + 1 < length) {
+                val n = this[i + 1]
+                if (n == '\\') {
+                    // 双反斜杠：若紧接 JSON-in-JS 二重转义序列（如 \\/、\\uXXXX、\\n、\\"），一步还原
+                    val n2 = if (i + 2 < length) this[i + 2] else null
+                    when (n2) {
+                        'u' -> {
+                            if (i + 6 < length) {
+                                val cp = substring(i + 3, i + 7).toIntOrNull(16)
+                                if (cp != null) {
+                                    sb.append(cp.toChar())
+                                    i += 7
+                                    continue
+                                }
+                            }
+                            sb.append('\\')
+                            i += 2
+                        }
+                        '/' -> { sb.append('/'); i += 3 }
+                        'n' -> { sb.append('\n'); i += 3 }
+                        'r' -> { sb.append('\r'); i += 3 }
+                        't' -> { sb.append('\t'); i += 3 }
+                        'b' -> { sb.append('\b'); i += 3 }
+                        'f' -> { sb.append('\u000C'); i += 3 }
+                        '"' -> { sb.append('"'); i += 3 }
+                        else -> { sb.append('\\'); i += 2 }
+                    }
+                } else {
+                    when (n) {
+                        'u' -> {
+                            if (i + 5 < length) {
+                                val cp = substring(i + 2, i + 6).toIntOrNull(16)
+                                if (cp != null) {
+                                    sb.append(cp.toChar())
+                                    i += 6
+                                    continue
+                                }
+                            }
+                            sb.append(c)
+                            i++
+                        }
+                        '/' -> { sb.append('/'); i += 2 }
+                        'n' -> { sb.append('\n'); i += 2 }
+                        'r' -> { sb.append('\r'); i += 2 }
+                        't' -> { sb.append('\t'); i += 2 }
+                        'b' -> { sb.append('\b'); i += 2 }
+                        'f' -> { sb.append('\u000C'); i += 2 }
+                        '"' -> { sb.append('"'); i += 2 }
+                        else -> { sb.append(c); i++ }
+                    }
+                }
+            } else {
+                sb.append(c)
+                i++
+            }
+        }
+        return sb.toString().replace("&amp;", "&")
+    }
 }

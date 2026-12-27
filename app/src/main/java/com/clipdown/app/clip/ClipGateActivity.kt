@@ -1,12 +1,12 @@
 package com.clipdown.app.clip
 
 import android.app.Activity
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -14,27 +14,29 @@ import kotlinx.coroutines.launch
  * 借道前台 Activity。
  *
  * Android 10+ 后台读不到剪贴板，因此这里用一个**完全透明、无动画、不进最近任务**的
- * Activity 把进程临时拉到前台，在 onResume 里读一次剪贴板，随后立即 finish。
- * 用户全程无感知（耗时约 100~300ms）。
+ * Activity 把进程临时拉到前台，在窗口获焦后读一次剪贴板，随后立即 finish。
  *
- * 触发时机：悬浮窗被点击、通知被点击、无障碍服务捕捉到"疑似复制"行为。
+ * 含 2 秒看门狗超时与 onDestroy 清理，防止被锁屏/系统弹窗拦截时透明窗滞留或泄漏回调。
  */
 class ClipGateActivity : Activity() {
 
-    private val handler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var handled = false
+    private var resultDelivered = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 不 setContentView：整窗透明
+        // 看门狗：若系统/锁屏阻止窗口获焦，2 秒后强制收口退出，避免透明窗口滞留阻挡触摸
+        scope.launch {
+            delay(GATE_TIMEOUT_MS)
+            if (!handled) {
+                handled = true
+                deliverResult(false)
+                finishAndRemoveTaskCompat()
+            }
+        }
     }
 
-    /**
-     * 必须等窗口真正拿到焦点再读剪贴板：Android 12+ 上 onResume 早于焦点授予，
-     * 在 onResume 里读会被 ClipboardService 以 "not in focus" 拒绝（实测日志）。
-     * 部分 ROM 焦点授予存在延迟，读取失败时短间隔重试。
-     */
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus || handled) return
@@ -47,27 +49,52 @@ class ClipGateActivity : Activity() {
                 delay(200)
             }
             val hit = if (!text.isNullOrBlank()) {
-                // force：借道读到的剪贴板始终视为用户意图，绕过 15 秒链接去重
                 LinkCenter.submit(text, LinkSource.GATE_CLIP, force = true)
             } else null
-            onResult?.invoke(hit != null)
-            onResult = null
-            // 交给悬浮窗弹窗展示，这里立刻退出前台
-            handler.postDelayed({ finishAndRemoveTaskCompat() }, 120)
+            deliverResult(hit != null)
+            delay(120)
+            finishAndRemoveTaskCompat()
         }
     }
 
     override fun onPause() {
         super.onPause()
-        overridePendingTransition(0, 0)
+        disableTransitionCompat()
+    }
+
+    override fun onDestroy() {
+        deliverResult(false)
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun deliverResult(found: Boolean) {
+        if (resultDelivered) return
+        resultDelivered = true
+        val cb = onResult
+        onResult = null
+        cb?.invoke(found)
     }
 
     private fun finishAndRemoveTaskCompat() {
-        finishAndRemoveTask()
-        overridePendingTransition(0, 0)
+        if (!isFinishing) {
+            finishAndRemoveTask()
+        }
+        disableTransitionCompat()
+    }
+
+    private fun disableTransitionCompat() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     companion object {
+        private const val GATE_TIMEOUT_MS = 2_000L
+
         /** 识别结果回调（悬浮窗迷你面板使用）：参数 = 剪贴板里是否命中受支持链接 */
         @Volatile
         var onResult: ((Boolean) -> Unit)? = null

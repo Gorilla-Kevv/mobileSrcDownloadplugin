@@ -78,3 +78,19 @@ data class SyncApiResponse(
     val message: String,
     val data: String? = null
 )
+
+@Serializable
+data class SyncPairClaimRequest(
+    val challenge: String
+)
+
+@Serializable
+data class SyncPairClaimResponse(
+    val success: Boolean,
+    val pending: Boolean,
+    val message: String,
+    val pin: String? = null,
+    val deviceName: String? = null,
+    val appVersion: String? = null,
+    val port: Int? = null
+)

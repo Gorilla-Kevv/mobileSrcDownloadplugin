@@ -1,6 +1,7 @@
 package com.clipdown.app.ui.components
 
 import com.clipdown.parser.model.Platform
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -28,5 +29,18 @@ class BookmarkletUtilTest {
         val script = BookmarkletUtil.generate(Platform.FACEBOOK)
         assertTrue(script.contains("c_user"))
         assertTrue(script.contains("clipdown://cookie?platform=facebook&data="))
+    }
+
+    @Test
+    fun `X 与 YouTube 书签脚本与目标网址独立配置 不再回落到 Instagram`() {
+        val xScript = BookmarkletUtil.generate(Platform.X)
+        assertTrue(xScript.contains("auth_token"))
+        assertTrue(xScript.contains("clipdown://cookie?platform=x&data="))
+        assertEquals("https://x.com/", BookmarkletUtil.getPlatformWebUrl(Platform.X))
+
+        val ytScript = BookmarkletUtil.generate(Platform.YOUTUBE)
+        assertTrue(ytScript.contains("SAPISID"))
+        assertTrue(ytScript.contains("clipdown://cookie?platform=youtube&data="))
+        assertEquals("https://m.youtube.com/", BookmarkletUtil.getPlatformWebUrl(Platform.YOUTUBE))
     }
 }

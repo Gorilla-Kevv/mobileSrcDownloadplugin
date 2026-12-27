@@ -3,6 +3,8 @@ package com.clipdown.parser
 import com.clipdown.parser.core.UrlUtil
 import com.clipdown.parser.model.Platform
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -168,5 +170,53 @@ class UrlUtilTest {
         val url = "https://www.xiaohongshu.com/explore/65f0a1b2c3d4e5f60718293a?xsec_token=KEEP_ME"
         assertTrue(UrlUtil.normalize(url).contains("xsec_token=KEEP_ME"))
         assertTrue(!UrlUtil.dedupKey(url).contains("xsec_token"))
+    }
+
+    @Test
+    fun `detectPlatform 不再对未知域名按 pathHints 猜平台（防 Cookie 泄露）`() {
+        assertNull(UrlUtil.detectPlatform("https://evil.example.com/explore/65f0a1b2c3d4e5f60718293a"))
+        assertNull(UrlUtil.detectPlatform("https://evil.example.com/video/123456"))
+        assertNull(UrlUtil.detectPlatform("https://evil.example.com/watch?v=dQw4w9WgXcQ"))
+        assertNull(UrlUtil.detectPlatform("https://evil.example.com/p/ABC12345/"))
+        assertNull(UrlUtil.detectPlatform("https://evil.example.com/user/profile/12345"))
+    }
+
+    @Test
+    fun `normalize 使用 rawQuery 和 rawPath 严格保留百分号编码`() {
+        val url = "https://www.xiaohongshu.com/explore/65f0a1b2c3d4e5f60718293a?xsec_token=CBK%2Babc%3D&utm_source=share"
+        val normalized = UrlUtil.normalize(url)
+        assertTrue("应保留 %2B 和 %3D 而不解码成 + 和 =: $normalized", normalized.contains("xsec_token=CBK%2Babc%3D"))
+        assertFalse("应剔除 utm_source: $normalized", normalized.contains("utm_source"))
+
+        val withSpace = "https://www.xiaohongshu.com/explore/my%20note?xsec_token=A%2FB"
+        assertEquals(withSpace, UrlUtil.normalize(withSpace))
+    }
+
+    @Test
+    fun `Facebook share 路径识别为短链`() {
+        assertTrue(UrlUtil.isShortLink("https://www.facebook.com/share/v/123456789/"))
+        assertTrue(UrlUtil.isShortLink("https://www.facebook.com/share/r/abcdefg/"))
+        assertTrue(UrlUtil.isShortLink("https://fb.watch/abc123/"))
+        assertFalse(UrlUtil.isShortLink("https://www.facebook.com/watch/?v=123456"))
+    }
+
+    @Test
+    fun `isSafeExternalUrl 拦截非 http 协议与内网回环地址`() {
+        assertTrue(UrlUtil.isSafeExternalUrl("https://www.xiaohongshu.com/explore/abc"))
+        assertTrue(UrlUtil.isSafeExternalUrl("http://x.com/a/status/1"))
+        assertFalse(UrlUtil.isSafeExternalUrl("file:///etc/passwd"))
+        assertFalse(UrlUtil.isSafeExternalUrl("javascript:alert(1)"))
+        assertFalse(UrlUtil.isSafeExternalUrl("http://127.0.0.1:8080/api"))
+        assertFalse(UrlUtil.isSafeExternalUrl("http://localhost:9000/test"))
+        assertFalse(UrlUtil.isSafeExternalUrl("http://169.254.169.254/latest/meta-data"))
+        assertFalse(UrlUtil.isSafeExternalUrl("http://192.168.1.1/admin"))
+        assertFalse(UrlUtil.isSafeExternalUrl("http://[::1]/secret"))
+    }
+
+    @Test
+    fun `extractAll 不对 http 链接产生重复的 https 副本`() {
+        val urls = UrlUtil.extractAll("看这个 http://www.xiaohongshu.com/explore/65f0a1b2c3d4e5f60718293a 哦")
+        assertEquals(1, urls.size)
+        assertEquals("http://www.xiaohongshu.com/explore/65f0a1b2c3d4e5f60718293a", urls[0])
     }
 }

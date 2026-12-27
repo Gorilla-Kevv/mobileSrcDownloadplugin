@@ -133,6 +133,8 @@ fun WebLoginDialog(
     val loginUrl = when (platform) {
         Platform.INSTAGRAM -> "https://www.instagram.com/accounts/login/"
         Platform.XIAOHONGSHU -> "https://www.xiaohongshu.com/login"
+        Platform.X -> "https://x.com/i/flow/login"
+        Platform.YOUTUBE -> "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fm.youtube.com%2F"
         Platform.FACEBOOK -> "https://m.facebook.com/login/"
         else -> "https://www.instagram.com/"
     }
@@ -140,6 +142,8 @@ fun WebLoginDialog(
     val watchDomain = when (platform) {
         Platform.INSTAGRAM -> "https://www.instagram.com/"
         Platform.XIAOHONGSHU -> "https://www.xiaohongshu.com/"
+        Platform.X -> "https://x.com/"
+        Platform.YOUTUBE -> "https://m.youtube.com/"
         Platform.FACEBOOK -> "https://m.facebook.com/"
         else -> loginUrl
     }
@@ -189,6 +193,18 @@ fun WebLoginDialog(
                 "https://www.xiaohongshu.com/",
                 "https://xiaohongshu.com/",
                 "https://edith.xiaohongshu.com/"
+            )
+            Platform.X -> listOf(
+                "https://x.com/",
+                "https://mobile.x.com/",
+                "https://twitter.com/",
+                "https://api.x.com/"
+            )
+            Platform.YOUTUBE -> listOf(
+                "https://m.youtube.com/",
+                "https://www.youtube.com/",
+                "https://youtube.com/",
+                "https://accounts.google.com/"
             )
             Platform.FACEBOOK -> listOf(
                 "https://m.facebook.com/",
@@ -403,7 +419,9 @@ fun WebLoginDialog(
                                 val tokenName = when (platform) {
                                     Platform.INSTAGRAM -> "sessionid"
                                     Platform.XIAOHONGSHU -> "web_session"
-                                    Platform.FACEBOOK -> "c_user"
+                                    Platform.X -> "auth_token"
+                                    Platform.YOUTUBE -> "SAPISID / LOGIN_INFO"
+                                    Platform.FACEBOOK -> "c_user 与 xs"
                                     else -> "核心鉴权令牌"
                                 }
                                 Toast.makeText(
@@ -579,7 +597,7 @@ fun WebLoginDialog(
                                     databaseEnabled = true
                                     useWideViewPort = true
                                     loadWithOverviewMode = true
-                                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                     javaScriptCanOpenWindowsAutomatically = true
                                     setSupportMultipleWindows(true)
                                     cacheMode = WebSettings.LOAD_DEFAULT
@@ -678,7 +696,14 @@ fun WebLoginDialog(
                                         androidx.webkit.WebViewCompat.addDocumentStartJavaScript(
                                             this,
                                             stealthJs,
-                                            setOf("https://*.instagram.com", "https://*.facebook.com", "https://*.xiaohongshu.com")
+                                            setOf(
+                                                "https://*.instagram.com",
+                                                "https://*.facebook.com",
+                                                "https://*.xiaohongshu.com",
+                                                "https://*.x.com",
+                                                "https://*.twitter.com",
+                                                "https://*.youtube.com"
+                                            )
                                         )
                                     }
                                 }
@@ -716,13 +741,15 @@ fun WebLoginDialog(
                                                 javaScriptEnabled = true
                                                 domStorageEnabled = true
                                                 databaseEnabled = true
-                                                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                                 userAgentString = view.settings.userAgentString
                                             }
                                             webViewClient = object : WebViewClient() {
                                                 override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
                                                     val u = req?.url?.toString() ?: return false
                                                     view.loadUrl(u)
+                                                    v?.stopLoading()
+                                                    v?.destroy()
                                                     return true
                                                 }
 
@@ -766,8 +793,10 @@ fun WebLoginDialog(
                                     }
 
                                     override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                                        // 国内加速器代理或自签证书容错，避免直接阻断白屏
-                                        handler?.proceed()
+                                        // 严禁放行无效 TLS 证书，防止登录页密码与 Cookie 遭中间人窃取
+                                        handler?.cancel()
+                                        hasMainFrameError = true
+                                        mainFrameErrorMessage = "安全证书校验失败（可能存在网络劫持或不受信任的代理证书），已拦截不安全连接。"
                                     }
 
                                     override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
@@ -943,7 +972,9 @@ fun WebLoginDialog(
                             val tokenName = when (platform) {
                                 Platform.INSTAGRAM -> "sessionid"
                                 Platform.XIAOHONGSHU -> "web_session"
-                                Platform.FACEBOOK -> "c_user"
+                                Platform.X -> "auth_token"
+                                Platform.YOUTUBE -> "SAPISID / LOGIN_INFO"
+                                Platform.FACEBOOK -> "c_user 与 xs"
                                 else -> "核心鉴权令牌"
                             }
                             Toast.makeText(

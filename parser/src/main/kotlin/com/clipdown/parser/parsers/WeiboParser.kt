@@ -23,12 +23,13 @@ class WeiboParser : PlatformParser {
     override val platform: Platform = Platform.WEIBO
     override val id: String = "weibo-mobile-v1"
 
-    private val idRegex = Regex("""/(?:detail|status)(?:es)?[/=](\d{6,25})""")
+    // 支持数字 ID（/detail/123、/status/123）及字母数字 bid（/uid/Ob123xyz、/status/Ob123xyz）
+    private val idRegex = Regex("""/(?:detail|status(?:es)?|\d{5,15})[/=]([0-9A-Za-z]{6,25})""")
 
     override fun canHandle(url: String): Boolean = idRegex.containsMatchIn(url)
 
     override fun parse(url: String, ctx: ParseContext): ParseResult {
-        val id = idRegex.find(url)?.groupValues?.getOrNull(1)
+        val weiboId = idRegex.find(url)?.groupValues?.getOrNull(1)
             ?: throw ParseException("无法从链接中提取微博 ID", platform, retryable = false)
 
         val headers = ctx.headersFor(platform, desktop = false) + mapOf(
@@ -39,15 +40,15 @@ class WeiboParser : PlatformParser {
         )
 
         // 通道 1：JSON 接口
-        val apiBody = runCatching { ctx.http.get("https://m.weibo.cn/statuses/show?id=$id", headers).body }
+        val apiBody = runCatching { ctx.http.get("https://m.weibo.cn/statuses/show?id=$weiboId", headers).body }
             .getOrNull()
         if (!apiBody.isNullOrBlank() && apiBody.trimStart().startsWith("{")) {
             val r = runCatching { build(apiBody, url) }.getOrNull()
-            if (r != null && !r.isEmpty) return r.copy(resolverId = "$id-api")
+            if (r != null && !r.isEmpty) return r.copy(resolverId = "${this.id}-api")
         }
 
         // 通道 2：详情页内联数据
-        val html = runCatching { ctx.http.get("https://m.weibo.cn/detail/$id", headers).body }.getOrNull()
+        val html = runCatching { ctx.http.get("https://m.weibo.cn/detail/$weiboId", headers).body }.getOrNull()
             ?: throw ParseException("无法获取微博内容", platform)
         val blob = HtmlUtil.inlineJson(html, "\$render_data") ?: html
 
@@ -61,11 +62,11 @@ class WeiboParser : PlatformParser {
         listOf("mp4_720p_mp4", "mp4_hd_mp4", "mp4_sd_mp4", "stream_url", "stream_url_hd", "mp4_1080p_mp4")
             .forEach { key -> HtmlUtil.jsonField(blob, key).forEach { if (it.startsWith("http")) videos.add(it) } }
         Regex("""(https?://[a-z0-9.\-]*\.(?:sina|weibo|weibocdn|sinajs)[a-z0-9.\-]*/[^"'\s\\]+?\.(?:mp4|m3u8)[^"'\s\\]*)""")
-            .findAll(blob).forEach { videos.add(it.groupValues[1]) }
+            .findAll(blob).forEach { videos.add(HtmlUtil.unescapeJsonOf(it.groupValues[1])) }
 
         val images = linkedSetOf<String>()
         Regex("""(https?://wx\d?\.sinaimg\.cn/[^"'\s\\]+?\.(?:jpg|png|gif|webp))""")
-            .findAll(blob).forEach { images.add(it.groupValues[1]) }
+            .findAll(blob).forEach { images.add(HtmlUtil.unescapeJsonOf(it.groupValues[1])) }
         HtmlUtil.jsonField(blob, "url").forEach {
             if (it.contains("sinaimg.cn") && it.startsWith("http")) images.add(it.substringBefore("?"))
         }
@@ -86,6 +87,8 @@ class WeiboParser : PlatformParser {
                 )
             }
             images.forEachIndexed { i, u ->
+                val ext = u.substringBefore('?').substringAfterLast('.', "jpg").lowercase()
+                    .takeIf { it in setOf("jpg", "jpeg", "png", "gif", "webp") } ?: "jpg"
                 add(
                     MediaItem(
                         id = "wb-i-$i",
@@ -93,7 +96,7 @@ class WeiboParser : PlatformParser {
                         kind = MediaKind.IMAGE,
                         quality = "原图 ${i + 1}",
                         rank = 80 - i,
-                        container = u.substringAfterLast('.').substringBefore('?'),
+                        container = ext,
                         headers = mapOf("Referer" to "https://m.weibo.cn/")
                     )
                 )

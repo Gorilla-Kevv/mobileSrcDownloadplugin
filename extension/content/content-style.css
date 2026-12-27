@@ -6,9 +6,26 @@
   right: 24px;
   z-index: 2147483647;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+  letter-spacing: normal;
+  box-sizing: border-box;
   user-select: none;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+.clipdown-floating-widget *,
+.clipdown-floating-widget *::before,
+.clipdown-floating-widget *::after {
+  box-sizing: border-box;
+}
+
+.clipdown-floating-widget button {
+  font-family: inherit;
+  letter-spacing: normal;
+  text-transform: none;
 }
 
 /* 悬浮球本体 */
@@ -132,6 +149,12 @@
 .clipdown-tool-btn:hover {
   color: #FFFFFF;
   background-color: #261945;
+}
+
+.clipdown-tool-btn.active {
+  color: #FFFFFF;
+  background-color: #7C3AED;
+  box-shadow: 0 0 0 1px #C084FC inset;
 }
 
 /* 媒体缩略图与标题 */
@@ -344,6 +367,10 @@
   line-height: 1.2;
   pointer-events: none;
   animation: clipdown-badge-pop 0.2s ease;
+}
+
+.clipdown-badge.hidden {
+  display: none !important;
 }
 
 @keyframes clipdown-badge-pop {
@@ -569,13 +596,13 @@
   position: absolute;
   right: 12px;
   bottom: 12px;
-  z-index: 999;
+  z-index: 20;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
-  /* 阶段 83：锚点尺寸不足时绝不竖排/挤压——保持单行，超宽由 max-width 省略 */
+  /* 锚点尺寸不足时保持单行并按 max-width 省略，不溢出卡片 */
   flex-wrap: nowrap;
   white-space: nowrap;
-  min-width: max-content;
   max-width: calc(100% - 24px);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -587,6 +614,7 @@
   color: #FFFFFF;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans", sans-serif;
   font-size: 11.5px;
+  line-height: 1.25;
   font-weight: 700;
   cursor: pointer;
   box-shadow: 0 4px 16px rgba(124, 58, 237, 0.5);
@@ -619,6 +647,13 @@
   border-color: #34D399 !important;
   color: #FFFFFF !important;
   box-shadow: 0 4px 18px rgba(16, 185, 129, 0.6) !important;
+}
+
+.clipdown-card-dl-btn.error {
+  background: linear-gradient(135deg, #991B1B, #DC2626) !important;
+  border-color: #FCA5A5 !important;
+  color: #FFFFFF !important;
+  box-shadow: 0 4px 18px rgba(220, 38, 38, 0.55) !important;
 }
 
 .clipdown-card-dl-icon {
@@ -660,6 +695,7 @@
 
 /* ── YouTube 专属注入按钮（操作栏与 Shorts） ── */
 .clipdown-yt-action-btn {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -670,7 +706,9 @@
   border: 1.5px solid #A855F7;
   background: linear-gradient(135deg, #170F2B, #2E1065);
   color: #FFFFFF;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
   font-size: 14px;
+  line-height: 1.2;
   font-weight: 600;
   cursor: pointer;
   box-shadow: 0 2px 10px rgba(168, 85, 247, 0.4);
@@ -691,7 +729,14 @@
   color: #FFFFFF !important;
 }
 
+.clipdown-yt-action-btn.error {
+  background: linear-gradient(135deg, #991B1B, #DC2626) !important;
+  border-color: #FCA5A5 !important;
+  color: #FFFFFF !important;
+}
+
 .clipdown-shorts-dl-btn {
+  box-sizing: border-box;
   width: 48px;
   height: 48px;
   border-radius: 50%;
@@ -699,6 +744,9 @@
   background: rgba(20, 13, 36, 0.85);
   backdrop-filter: blur(8px);
   color: #FFFFFF;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 11px;
+  line-height: 1.1;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -713,6 +761,16 @@
   background: #7C3AED;
   border-color: #C084FC;
   transform: scale(1.08);
+}
+
+.clipdown-shorts-dl-btn.success {
+  background: linear-gradient(135deg, #059669, #10B981) !important;
+  border-color: #34D399 !important;
+}
+
+.clipdown-shorts-dl-btn.error {
+  background: linear-gradient(135deg, #991B1B, #DC2626) !important;
+  border-color: #FCA5A5 !important;
 }
 
 

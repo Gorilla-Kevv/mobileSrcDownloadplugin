@@ -41,14 +41,15 @@ class InstagramProfileParser : ProfileParser {
         ctx: ParseContext,
         pages: Int
     ): ProfileResult {
-        // 缺登录态属于"用户还没配置"，不该计入风控失败——否则连点两次就把补好 Cookie 的用户锁在冷却里
-        if (ctx.cookieProvider(platform).isNullOrBlank()) {
+        val cookie = ctx.cookieProvider(platform)
+        if (cookie.isNullOrBlank()) {
             throw ParseException(
                 "Instagram 主页需要登录态。请在「设置 → Instagram Cookie」粘贴浏览器 Cookie 后重试",
                 platform, retryable = false
             )
         }
-        return IgRiskGuard.guard(ctx, id) { parseChannels(url, handle, ctx) }
+        val hasSession = cookie.contains("sessionid=")
+        return IgRiskGuard.guard(ctx, id, countsFailure = hasSession) { parseChannels(url, handle, ctx) }
     }
 
     private fun parseChannels(url: String, handle: String, ctx: ParseContext): ProfileResult {
@@ -230,7 +231,8 @@ class InstagramProfileParser : ProfileParser {
      * 不能按路径段匹配。
      */
     private fun coverFor(html: String, code: String): String? {
-        val raw = Regex("""["']([^"']*$code[^"']*\.(?:jpg|jpeg|png|webp)[^"']*)["']""", RegexOption.IGNORE_CASE)
+        val escapedCode = Regex.escape(code)
+        val raw = Regex("""["']([^"']*$escapedCode[^"']*\.(?:jpg|jpeg|png|webp)[^"']*)["']""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.get(1) ?: return null
         return when {
             raw.startsWith("http") -> raw

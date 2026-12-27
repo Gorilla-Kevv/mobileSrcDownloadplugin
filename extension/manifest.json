@@ -1,33 +1,43 @@
 {
   "manifest_version": 3,
   "name": "ClipDown 跨端助手",
-  "version": "1.7.1",
-  "description": "ClipDown 电脑端官方扩展：专注 X、Instagram、YouTube、小红书的高速媒体直接下载与解析，支持 YouTube 视频与 Shorts 页面直下、全清晰度解析、瀑布流卡片下载、Instagram 多图图集无损解析、X/Instagram 智能点赞监控与博主全页面深度批量下载。",
+  "version": "1.8.0",
+  "description": "ClipDown 电脑端官方扩展：专注 X、Instagram、YouTube、小红书的高速媒体直接下载与解析，支持 YouTube 视频与 Shorts 解析、瀑布流卡片下载、Instagram 多图图集无损解析、X/Instagram 智能点赞监控与跨端同步。",
   "permissions": [
     "cookies",
     "storage",
     "tabs",
     "activeTab",
     "downloads",
-    "scripting",
-    "webRequest"
+    "webRequest",
+    "declarativeNetRequest"
   ],
   "host_permissions": [
     "*://*.instagram.com/*",
+    "*://*.cdninstagram.com/*",
+    "*://*.fbcdn.net/*",
     "*://*.xiaohongshu.com/*",
+    "*://*.xhscdn.com/*",
     "*://*.twitter.com/*",
     "*://*.x.com/*",
     "*://*.youtube.com/*",
     "*://*.youtu.be/*",
     "*://*.googlevideo.com/*",
     "*://*.facebook.com/*",
-    "*://*.bilibili.com/*",
     "*://api.fxtwitter.com/*",
     "*://api.vxtwitter.com/*",
-    "*://api.cobalt.tools/*",
     "http://*/*",
     "https://*/*"
   ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "clipdown_net_rules",
+        "enabled": true,
+        "path": "rules/net-rules.json"
+      }
+    ]
+  },
   "action": {
     "default_popup": "popup/popup.html",
     "default_icon": {
@@ -41,9 +51,26 @@
   },
   "content_scripts": [
     {
-      "matches": ["*://*.instagram.com/*"],
+      "matches": [
+        "*://*.instagram.com/*",
+        "*://*.x.com/*",
+        "*://*.twitter.com/*",
+        "*://*.xiaohongshu.com/*"
+      ],
+      "js": ["content/page-network-hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://*.instagram.com/*",
+        "*://*.x.com/*",
+        "*://*.twitter.com/*",
+        "*://*.xiaohongshu.com/*"
+      ],
       "js": ["content/instagram-network.js"],
-      "run_at": "document_start"
+      "run_at": "document_start",
+      "world": "ISOLATED"
     },
     {
       "matches": [
@@ -54,7 +81,7 @@
         "*://*.youtube.com/*",
         "*://*.youtu.be/*"
       ],
-      "js": ["content/content-script.js"],
+      "js": ["shared/instagram.js", "shared/x.js", "content/content-script.js"],
       "css": ["content/content-style.css"],
       "run_at": "document_idle"
     }

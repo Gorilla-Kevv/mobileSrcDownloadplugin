@@ -34,7 +34,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.ExitToApp
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -274,7 +274,7 @@ private fun ReadyBody(
                     result.media.indices.forEach { if (it !in state.selectedIndices) onSelect(it) }
                 }) { Text("全选", color = SeedBlue, style = MaterialTheme.typography.labelLarge) }
                 TextButton(onClick = {
-                    state.selectedIndices.toList().sortedDescending().forEach { if (result.media[it].kind != MediaKind.VIDEO) onSelect(it) }
+                    result.media.indices.forEach { idx -> val isVideo = result.media[idx].kind == MediaKind.VIDEO; if (isVideo != (idx in state.selectedIndices)) onSelect(idx) }
                 }) { Text("仅视频", color = SeedBlue, style = MaterialTheme.typography.labelLarge) }
                 TextButton(onClick = {
                     state.selectedIndices.toList().forEach { onSelect(it) }
@@ -354,7 +354,7 @@ private fun ReadyBody(
                     border = BorderStroke(1.dp, SeedBlue.copy(alpha = 0.7f)),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
                 ) {
-                    Icon(Icons.Default.ExitToApp, contentDescription = null, modifier = Modifier.size(16.dp), tint = SeedBlue)
+                    Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = null, modifier = Modifier.size(16.dp), tint = SeedBlue)
                     Spacer(Modifier.width(6.dp))
                     Text("跳转至剪存应用", color = Color.White.copy(0.92f), style = MaterialTheme.typography.labelLarge)
                 }

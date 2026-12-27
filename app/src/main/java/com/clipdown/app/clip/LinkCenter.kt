@@ -3,6 +3,8 @@ package com.clipdown.app.clip
 import com.clipdown.parser.core.ParserEngine
 import com.clipdown.parser.model.ParseResult
 import com.clipdown.parser.model.Platform
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -46,16 +48,20 @@ data class DetectedLink(
 )
 
 /**
- * 链接中枢：所有通道（剪贴板 / 无障碍 / 分享 / 手动）统一汇聚到这里，
- * 再由悬浮窗、主页等订阅方消费。
+ * 链接中枢：所有通道（剪贴板 / 无障碍 / 分享 / 手动 / PC 同步）统一汇聚到这里，
+ * 再由悬浮窗、主页与 ClipDownApp 消费。
  *
- * 同时承担去重职责：同一条链接在 [DedupeWindows.LINK_REEMIT_MS] 内只触发一次，
- * 避免用户在 Instagram 里反复复制链接导致弹窗刷屏。
+ * - 线程安全：`submitUrl` 加锁防止无障碍后台线程与借道主线程并发穿透去重窗口；
+ * - PC_SYNC 无界队列：批量推送 >9 条绝不溢出丢弃，即使悬浮窗未开启也能可靠消费。
  */
 object LinkCenter {
 
     private val _detected = MutableSharedFlow<DetectedLink>(replay = 1, extraBufferCapacity = 8)
     val detected: SharedFlow<DetectedLink> = _detected.asSharedFlow()
+
+    /** PC 跨端推送专用无界通道：由 ClipDownApp.appScope 持续消费，永不丢包 */
+    private val _pcSyncQueue = Channel<DetectedLink>(Channel.UNLIMITED)
+    val pcSyncQueue: ReceiveChannel<DetectedLink> get() = _pcSyncQueue
 
     private val _last = MutableStateFlow<DetectedLink?>(null)
     val last: StateFlow<DetectedLink?> = _last.asStateFlow()
@@ -80,19 +86,23 @@ object LinkCenter {
         source: LinkSource,
         rawText: String = "",
         force: Boolean = false
-    ): DetectedLink? {
+    ): DetectedLink? = synchronized(this) {
         val previous = _last.value
         val now = System.currentTimeMillis()
         if (previous != null && previous.url == url) {
             val elapsed = now - previous.detectedAtMillis
-            if (!force && elapsed < DedupeWindows.LINK_REEMIT_MS) return null
-            // 阶段 79：即使 force=true（例如无障碍与借道 Activity 瞬间并发），也硬拦一个短窗口，彻底杜绝双触发
-            if (force && elapsed < DedupeWindows.LINK_FORCE_REEMIT_MS) return null
+            if (!force && elapsed < DedupeWindows.LINK_REEMIT_MS) return@synchronized null
+            // 即使 force=true（例如无障碍与借道 Activity 瞬间并发），也硬拦 1s 硬窗口，杜绝双触发
+            if (force && elapsed < DedupeWindows.LINK_FORCE_REEMIT_MS) return@synchronized null
         }
         val link = DetectedLink(url, platform, source, rawText, detectedAtMillis = now)
         _last.value = link
-        _detected.tryEmit(link)
-        return link
+        if (source == LinkSource.PC_SYNC) {
+            _pcSyncQueue.trySend(link)
+        } else {
+            _detected.tryEmit(link)
+        }
+        link
     }
 
     /** 解析结果回填 */
@@ -101,7 +111,9 @@ object LinkCenter {
     }
 
     fun clear() {
-        _last.value = null
-        _lastResult.value = null
+        synchronized(this) {
+            _last.value = null
+            _lastResult.value = null
+        }
     }
 }

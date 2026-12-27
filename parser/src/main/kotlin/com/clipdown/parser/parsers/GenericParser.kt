@@ -29,7 +29,11 @@ class GenericParser : PlatformParser {
         )
         val resp = runCatching { ctx.http.get(url, headers) }
             .getOrElse { throw ParseException("网络请求失败：${it.message}", Platform.GENERIC) }
+        if (!resp.isSuccessful) {
+            throw ParseException("页面返回 HTTP ${resp.code}", Platform.GENERIC)
+        }
         val html = resp.body ?: throw ParseException("页面内容为空", Platform.GENERIC)
+        val baseUrl = resp.finalUrl.ifBlank { url }
 
         val media = mutableListOf<MediaItem>()
 
@@ -37,43 +41,47 @@ class GenericParser : PlatformParser {
             HtmlUtil.meta(html, "og:video:url"),
             HtmlUtil.meta(html, "og:video"),
             HtmlUtil.meta(html, "twitter:player:stream")
-        ).forEachIndexed { i, u ->
+        ).mapNotNull { resolveRelative(baseUrl, it) }.distinct().forEachIndexed { i, u ->
+            val isM3u8 = u.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
             media += MediaItem(
                 id = "og-v-$i",
                 url = u,
-                kind = if (u.contains(".m3u8")) MediaKind.VIDEO else MediaKind.VIDEO,
+                kind = MediaKind.VIDEO,
                 quality = "页面声明的媒体",
                 rank = 100 - i,
-                container = if (u.contains(".m3u8")) "m3u8" else "mp4",
-                isPlaylist = u.contains(".m3u8")
+                container = if (isM3u8) "m3u8" else "mp4",
+                isPlaylist = isM3u8
             )
         }
 
         if (media.isEmpty()) {
-            HtmlUtil.findVideoSources(html).take(3).forEachIndexed { i, u ->
+            HtmlUtil.findVideoSources(html).mapNotNull { resolveRelative(baseUrl, it) }.distinct().take(3).forEachIndexed { i, u ->
+                val isM3u8 = u.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
                 media += MediaItem(
                     id = "dom-v-$i",
                     url = u,
                     kind = MediaKind.VIDEO,
                     quality = "页面内嵌媒体 ${i + 1}",
                     rank = 90 - i,
-                    container = if (u.contains(".m3u8")) "m3u8" else "mp4",
-                    isPlaylist = u.contains(".m3u8")
+                    container = if (isM3u8) "m3u8" else "mp4",
+                    isPlaylist = isM3u8
                 )
             }
         }
 
         val images = linkedSetOf<String>()
-        HtmlUtil.meta(html, "og:image")?.let { images.add(it) }
-        HtmlUtil.findImages(html, 8).forEach { images.add(it) }
+        HtmlUtil.meta(html, "og:image")?.let { resolveRelative(baseUrl, it) }?.let { images.add(it) }
+        HtmlUtil.findImages(html, 8).mapNotNull { resolveRelative(baseUrl, it) }.forEach { images.add(it) }
         images.forEachIndexed { i, u ->
+            val ext = u.substringBefore('?').substringAfterLast('.', "jpg").lowercase()
+                .takeIf { it in setOf("jpg", "jpeg", "png", "webp", "gif") } ?: "jpg"
             media += MediaItem(
                 id = "og-i-$i",
                 url = u,
                 kind = MediaKind.IMAGE,
                 quality = if (i == 0) "封面" else "图片 $i",
                 rank = 60 - i,
-                container = "jpg"
+                container = ext
             )
         }
 
@@ -86,9 +94,17 @@ class GenericParser : PlatformParser {
             media = media,
             title = HtmlUtil.meta(html, "og:title") ?: HtmlUtil.title(html),
             author = HtmlUtil.meta(html, "og:site_name"),
-            cover = HtmlUtil.meta(html, "og:image"),
+            cover = HtmlUtil.meta(html, "og:image")?.let { resolveRelative(baseUrl, it) },
             source = ParseSource.LOCAL,
             warning = "通用解析，清晰度与完整性不保证"
         ).copy(description = HtmlUtil.meta(html, "og:description"))
+    }
+
+    private fun resolveRelative(baseUrl: String, candidate: String): String? {
+        val trimmed = candidate.trim()
+        if (trimmed.isBlank()) return null
+        val resolved = runCatching { java.net.URI(baseUrl).resolve(trimmed).toString() }.getOrNull()
+            ?: return null
+        return resolved.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
     }
 }

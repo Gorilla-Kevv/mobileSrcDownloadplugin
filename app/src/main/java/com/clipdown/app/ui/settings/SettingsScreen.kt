@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -105,13 +106,14 @@ fun SettingsScreen() {
     val pairedComputer by SyncManager.pairedComputer.collectAsStateWithLifecycle()
     var showSyncDialog by remember { mutableStateOf(false) }
     var cookieRefreshToken by remember { mutableStateOf(0) }
+    val latestFloatEnabled by rememberUpdatedState(floatEnabled)
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 val granted = FloatingWindowService.hasPermission(context)
                 hasOverlayPermission = granted
-                if (granted && floatEnabled) {
+                if (granted && latestFloatEnabled) {
                     FloatingWindowService.tryStart(context)
                 }
             }
@@ -280,20 +282,25 @@ fun SettingsScreen() {
                     trailing = { StatusPill(if (enabledPlatforms.isEmpty()) "全部" else "${enabledPlatforms.size} 个", Tone.Brand) }
                 )
                 VSpace(AppTheme.spacing.xs)
-                Platform.entries.filter { it != Platform.GENERIC }.forEach { p ->
+                val selectablePlatforms = remember { Platform.entries.filter { it != Platform.GENERIC } }
+                val allPlatformIds = remember(selectablePlatforms) { selectablePlatforms.map { it.id }.toSet() }
+                selectablePlatforms.forEach { p ->
                     val checked = enabledPlatforms.isEmpty() || enabledPlatforms.contains(p.id)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                val next = if (enabledPlatforms.contains(p.id) && enabledPlatforms.isNotEmpty()) {
-                                    enabledPlatforms - p.id
-                                } else {
-                                    enabledPlatforms + p.id
+                                val next = when {
+                                    // 原为"全部监听"（空集）：取消勾选某平台 = 仅排除该平台，而非反选成只剩它
+                                    enabledPlatforms.isEmpty() -> allPlatformIds - p.id
+                                    enabledPlatforms.contains(p.id) -> enabledPlatforms - p.id
+                                    else -> {
+                                        val added = enabledPlatforms + p.id
+                                        if (added.size >= allPlatformIds.size) emptySet() else added
+                                    }
                                 }
                                 scope.launch {
                                     settings.setEnabledPlatforms(next)
-                                    ParserEngine.updateConfig(settings.parserConfig())
                                 }
                             }
                             .padding(vertical = 6.dp),
@@ -580,7 +587,6 @@ fun SettingsScreen() {
                 ) { v ->
                     scope.launch {
                         settings.setRemoteEnabled(v)
-                        ParserEngine.updateConfig(settings.parserConfig())
                     }
                 }
                 Hairline()
@@ -592,7 +598,6 @@ fun SettingsScreen() {
                         endpoint = it
                         scope.launch {
                             settings.setRemoteEndpoint(it)
-                            ParserEngine.updateConfig(settings.parserConfig())
                         }
                     },
                     label = { Text("服务地址") },
@@ -611,7 +616,6 @@ fun SettingsScreen() {
                         token = it
                         scope.launch {
                             settings.setRemoteToken(it)
-                            ParserEngine.updateConfig(settings.parserConfig())
                         }
                     },
                     label = { Text("鉴权 Key（可留空）") },

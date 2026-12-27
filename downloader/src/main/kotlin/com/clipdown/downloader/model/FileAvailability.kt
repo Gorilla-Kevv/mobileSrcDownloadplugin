@@ -66,28 +66,44 @@ object FileAvailabilityChecker {
 
         val now = System.currentTimeMillis()
         if (useCache) {
-            cache[key]?.let { (at, value) ->
-                if (now - at < CACHE_TTL_MS) return value
+            synchronized(cache) {
+                cache[key]?.let { (at, value) ->
+                    if (now - at < CACHE_TTL_MS) return value
+                }
             }
         }
 
         val result = probe(context, localUri, localPath)
-        cache[key] = now to result
+        synchronized(cache) {
+            cache[key] = now to result
+        }
         return result
     }
 
     private fun probe(context: Context, localUri: String?, localPath: String?): FileAvailability {
         if (localUri.isNullOrBlank() && localPath.isNullOrBlank()) return FileAvailability.Unknown
 
-        // 1. content:// 优先：相册里被隐藏或移走后，openAssetFileDescriptor 会抛异常
+        // 1. content:// 或 file:// 优先探测（Android 10+ 为 content://，Android 8/9 为 file://）
         if (!localUri.isNullOrBlank()) {
             val uri = runCatching { Uri.parse(localUri) }.getOrNull()
-            if (uri != null && uri.scheme == "content") {
-                val readable = runCatching {
-                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
-                }.getOrNull() != null
-                if (readable) return FileAvailability.Available
-                // content 不可读时继续用路径兜底（有些机型 Uri 失效但文件仍在）
+            when {
+                uri != null && uri.scheme == "content" -> {
+                    val readable = runCatching {
+                        context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+                    }.getOrNull() != null
+                    if (readable) return FileAvailability.Available
+                }
+                uri != null && uri.scheme == "file" -> {
+                    val path = uri.path
+                    if (!path.isNullOrBlank()) {
+                        val f = File(path)
+                        if (f.exists() && f.length() > 0) return FileAvailability.Available
+                    }
+                }
+                localUri.startsWith("/") -> {
+                    val f = File(localUri)
+                    if (f.exists() && f.length() > 0) return FileAvailability.Available
+                }
             }
         }
 
@@ -102,5 +118,5 @@ object FileAvailabilityChecker {
     }
 
     /** 文件被用户重新放回后，清掉缓存让 UI 立刻恢复可预览 */
-    fun invalidate() = cache.clear()
+    fun invalidate() = synchronized(cache) { cache.clear() }
 }

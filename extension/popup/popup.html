@@ -8,6 +8,9 @@
 </head>
 <body>
   <div class="app-container">
+    <!-- 全局非阻塞提示条（替代原生 alert） -->
+    <div id="toast-banner" class="toast-banner hidden" role="status" aria-live="polite"></div>
+
     <!-- 头部导航与品牌 -->
     <header class="header">
       <div class="brand">
@@ -17,7 +20,7 @@
           <div class="subtitle">X · Instagram · YouTube · 小红书</div>
         </div>
       </div>
-      <div id="connection-pill" class="pill pill-offline" title="点击配置连接">
+      <div id="connection-pill" class="pill pill-offline" title="点击配置手机连接">
         <span class="status-dot"></span>
         <span class="status-label">未连接手机</span>
       </div>
@@ -41,7 +44,7 @@
 
     <!-- 标签内容区 -->
     <main class="content">
-      <!-- 标签 1：快捷嗅探与电脑直接下载（核心重点功能） -->
+      <!-- 标签 1：快捷嗅探与电脑直接下载 -->
       <section id="tab-sniffer" class="tab-pane active">
         <!-- 全页面/主页采集快捷引导条 -->
         <div id="page-harvester-banner" class="harvester-banner hidden">
@@ -62,7 +65,7 @@
               <span id="media-platform-badge" class="pill pill-brand">检测中...</span>
               <span id="media-type-badge" class="pill pill-neutral">正在扫描</span>
             </div>
-            
+
             <div class="media-preview-row">
               <img id="media-cover-img" class="media-cover" src="../icons/icon48.png" alt="Cover" />
               <div class="media-meta">
@@ -121,7 +124,7 @@
         <div class="notice-card">
           <div class="notice-icon">🛡️</div>
           <div class="notice-text">
-            读取电脑 Edge / Chrome 中已登录的 Cookie 并一键灌入手机，<strong>彻底绕过手机端 Instagram、小红书、X 等风控与 2FA 死循环</strong>！
+            读取电脑 Edge / Chrome 中已登录的 Cookie 并一键灌入手机，<strong>绕过手机端 Instagram、小红书、X 等风控与 2FA 验证</strong>！
           </div>
         </div>
 
@@ -173,7 +176,7 @@
           <div class="platform-row" data-platform="facebook">
             <div class="platform-info">
               <div class="platform-name">Facebook</div>
-              <div class="platform-desc">高清视频与图集帖 (c_user/xs)</div>
+              <div class="platform-desc">高清视频与图集帖 (c_user + xs)</div>
             </div>
             <div class="platform-status">
               <span class="pill pill-neutral checking">检测中...</span>
@@ -190,6 +193,16 @@
 
         <div class="offline-tools">
           <div class="tools-title">离线备用通道（非同一局域网时使用）：</div>
+          <div class="offline-select-row">
+            <label for="offline-platform-select">选择平台：</label>
+            <select id="offline-platform-select">
+              <option value="x">X (Twitter)</option>
+              <option value="instagram">Instagram</option>
+              <option value="xiaohongshu">小红书</option>
+              <option value="youtube">YouTube</option>
+              <option value="facebook">Facebook</option>
+            </select>
+          </div>
           <div class="tools-row">
             <button id="btn-qr-sync" class="btn btn-secondary btn-sm">📱 扫码同步</button>
             <button id="btn-copy-deeplink" class="btn btn-secondary btn-sm">🔗 复制 DeepLink 协议</button>
@@ -197,30 +210,30 @@
         </div>
       </section>
 
-      <!-- 标签 3：下载记录同步 -->
+      <!-- 标签 3：下载记录双向同步 -->
       <section id="tab-tasks" class="tab-pane">
         <div class="tasks-toolbar">
           <div class="stats-text" id="tasks-stats-text">📱 手机记录: 0 · 🖥️ 电脑记录: 0</div>
           <div class="toolbar-actions">
-            <button id="btn-pull-tasks" class="btn btn-sm btn-primary" title="从手机拉取下载记录">
+            <button id="btn-pull-tasks" class="btn btn-sm btn-primary" title="推送电脑记录并拉取手机下载记录">
               🔄 双向同步
             </button>
           </div>
         </div>
 
         <div class="search-bar">
-          <input type="text" id="tasks-search-input" placeholder="🔍 搜索任务标题或平台..." />
+          <input type="text" id="tasks-search-input" placeholder="🔍 搜索任务标题、平台或链接..." />
         </div>
 
         <div class="tasks-list" id="tasks-list-container">
           <div class="empty-state">
             <div class="empty-icon">📭</div>
-            <div class="empty-text">暂无同步记录，点击上方「双向同步」即可拉取手机历史任务</div>
+            <div class="empty-text">暂无下载记录，在电脑下载或点击上方「双向同步」即可同步历史任务</div>
           </div>
         </div>
       </section>
 
-      <!-- 标签 4：设置中心（下载目录管理与手机配对） -->
+      <!-- 标签 4：设置中心（下载目录、远端解析与手机配对） -->
       <section id="tab-settings" class="tab-pane">
         <!-- 卡片 A：电脑端下载目录设置 -->
         <div class="settings-card" id="card-download-dir-settings">
@@ -235,10 +248,9 @@
             <div class="input-hint">可输入多级子文件夹，例如 <code>ClipDown</code> 或 <code>MediaVault/Videos</code></div>
           </div>
 
-          <!-- 实时保存路径预览 -->
           <div class="path-preview-box">
             <div class="preview-title">📂 实时保存路径效果：</div>
-            <div class="preview-path" id="preview-path-text">此电脑 > 下载 / <strong>ClipDown</strong> / <strong>[平台名]</strong> / 视频.mp4</div>
+            <div class="preview-path" id="preview-path-text">此电脑 &gt; 下载 / <strong>ClipDown</strong> / <strong>[平台名]</strong> / 视频.mp4</div>
           </div>
 
           <div class="checkbox-group">
@@ -248,7 +260,7 @@
             </label>
             <label class="checkbox-label highlight-checkbox">
               <input type="checkbox" id="check-prompt-saveas" />
-              <span class="checkbox-text">每次下载弹出另存为窗口 <strong>(可自由选择 D盘、E盘、桌面或任意目录)</strong></span>
+              <span class="checkbox-text">单文件下载弹出另存为窗口 <strong>(批量下载将自动静默保存，防止弹窗轰炸)</strong></span>
             </label>
           </div>
 
@@ -259,10 +271,9 @@
           </div>
           <div id="download-settings-status" class="status-box hidden"></div>
 
-          <!-- 浏览器根目录修改引导 -->
           <div class="root-dir-tip">
             <div class="tip-header">💡 如何将整机默认下载盘从 C 盘改到 D/E 盘？</div>
-            <div class="tip-body">Chromium 扩展受安全沙箱保护，默认以浏览器下载盘为根目录。您只需在浏览器设置中一键修改默认位置：</div>
+            <div class="tip-body">Chromium 扩展默认以浏览器下载目录为根目录。复制以下地址到地址栏即可修改默认盘符：</div>
             <div class="tip-actions">
               <button id="btn-open-edge-settings" class="btn btn-secondary btn-xs">复制 Edge 下载设置网址</button>
               <button id="btn-open-chrome-settings" class="btn btn-secondary btn-xs">复制 Chrome 下载设置网址</button>
@@ -270,28 +281,53 @@
           </div>
         </div>
 
-        <!-- 卡片 B：手机局域网配对设置 -->
+        <!-- 卡片 B：自建远端解析服务（YouTube 1080p 音画合一） -->
+        <div class="settings-card" id="card-remote-api-settings">
+          <div class="card-header-row">
+            <div class="card-heading-title">🌐 远端解析服务 (YouTube 推荐)</div>
+            <span class="pill pill-neutral">可选</span>
+          </div>
+
+          <div class="form-group">
+            <label for="input-custom-remote-api">自建 Cobalt / 远端解析地址</label>
+            <input type="text" id="input-custom-remote-api" placeholder="例如: https://cobalt.example.com" />
+            <div class="input-hint">配置后 YouTube 将优先通过自建服务获取 1080p 含音轨 MP4（支持 Cobalt v10 / v7）</div>
+          </div>
+
+          <div class="form-group">
+            <label for="input-custom-remote-token">访问令牌 / API Key (可选)</label>
+            <input type="password" id="input-custom-remote-token" placeholder="留空表示免鉴权；支持 API Key 或 JWT" />
+          </div>
+
+          <div class="form-actions">
+            <button id="btn-save-remote-settings" class="btn btn-secondary btn-block">
+              💾 保存远端解析配置
+            </button>
+          </div>
+          <div id="remote-settings-status" class="status-box hidden"></div>
+        </div>
+
+        <!-- 卡片 C：手机局域网配对设置 -->
         <div class="settings-card" id="card-mobile-sync-settings">
           <div class="card-header-row">
-          <div class="card-heading-title">📱 手机连接</div>
+            <div class="card-heading-title">📱 手机连接</div>
             <span class="pill pill-neutral">跨端同步</span>
           </div>
 
-          <!-- 免手动输入：扫码/粘贴/自动搜寻 3 大极速配对工具 -->
           <div class="quick-pair-toolbar">
-            <button id="btn-show-pair-qr" class="btn btn-primary btn-sm btn-pair-action" title="先发现手机，再生成二维码供手机扫描">
+            <button id="btn-show-pair-qr" class="btn btn-primary btn-sm btn-pair-action" title="立即生成一次性配对二维码，手机扫码自动配对">
               📱 显示二维码，手机扫
             </button>
-            <button id="btn-auto-discover" class="btn btn-secondary btn-sm btn-pair-action" title="并发扫描局域网，自动寻找手机端 ClipDown">
+            <button id="btn-auto-discover" class="btn btn-secondary btn-sm btn-pair-action" title="扫描常见局域网网段，寻找手机端 ClipDown">
               🔍 自动搜寻
             </button>
-            <button id="btn-paste-pairing" class="btn btn-secondary btn-sm btn-pair-action" title="识别手机复制的手动连接信息">
-              ⚡ 手动信息
+            <button id="btn-paste-pairing" class="btn btn-secondary btn-sm btn-pair-action" title="从剪贴板识别手机复制的地址与 PIN">
+              ⚡ 粘贴口令
             </button>
           </div>
 
           <div class="form-group">
-            <label for="input-phone-url">手机服务地址 (局域网 IP & 端口)</label>
+            <label for="input-phone-url">手机服务地址 (局域网 IP &amp; 端口)</label>
             <input type="text" id="input-phone-url" placeholder="例如: http://192.168.1.108:8765" />
             <div class="input-hint">手机「设置 → 电脑端插件与跨端同步」可查看本机地址</div>
           </div>
@@ -299,7 +335,7 @@
           <div class="form-group">
             <label for="input-phone-pin">6 位安全配对码 (PIN)</label>
             <input type="text" id="input-phone-pin" maxlength="6" placeholder="例如: 839201" />
-            <div class="input-hint">输入手机「查看地址、PIN 与手动连接」里的 6 位 PIN</div>
+            <div class="input-hint">扫码配对会自动获取；手动连接时填写手机显示的 6 位 PIN</div>
           </div>
 
           <div class="form-actions">
@@ -311,11 +347,11 @@
           <div id="settings-status-box" class="status-box hidden"></div>
 
           <div class="guide-box">
-            <div class="guide-title">📖 极速连接方式（推荐顺序）：</div>
+            <div class="guide-title">📖 极速配对流程（免手输 PIN）：</div>
             <ol class="guide-steps">
-              <li><strong>电脑发现手机</strong>：手机开启同步服务，电脑点「自动搜寻」，也可手动填地址与 PIN；</li>
-              <li><strong>电脑显示二维码</strong>：点「显示二维码，手机扫」，二维码包含刚发现的手机地址和 PIN；</li>
-              <li><strong>手机确认连接</strong>：打开手机「设置 → 连接电脑 · 扫描电脑二维码」，识别后电脑主动连接。</li>
+              <li>确保手机与电脑在同一 Wi-Fi，手机打开「设置 → 电脑端插件与跨端同步」；</li>
+              <li>电脑点击上方 <strong>「📱 显示二维码，手机扫」</strong> 立即生成一次性挑战二维码；</li>
+              <li>手机点击 <strong>「连接电脑 · 扫描电脑二维码」</strong> 扫此码，电脑即自动认领 PIN 并建立连接。</li>
             </ol>
           </div>
         </div>
@@ -325,11 +361,10 @@
     <!-- 底部状态条 -->
     <footer class="footer">
       <span id="footer-status">就绪</span>
-      <!-- 版本号由 popup.js 从 manifest 读取注入，勿在此硬编码（单一来源 = manifest.json） -->
       <span class="version" id="app-version"></span>
     </footer>
 
-    <!-- 弹窗 1：电脑生成标准二维码，手机扫描确认 -->
+    <!-- 弹窗 1：电脑生成挑战二维码，手机扫描自动完成配对 -->
     <div id="modal-pair-qr" class="modal hidden">
       <div class="modal-content">
         <div class="modal-header">
@@ -338,13 +373,13 @@
         </div>
         <div class="modal-body">
           <div id="pair-qr-container" class="qrcode-wrapper"></div>
-          <div class="qr-hint" id="pair-qr-hint" style="white-space:pre-line;">正在发现手机…</div>
-          <button id="btn-refresh-pair-qr" class="btn btn-secondary btn-sm btn-block">🔄 重新读取手机地址与 PIN</button>
+          <div class="qr-hint" id="pair-qr-hint">正在生成一次性配对二维码…</div>
+          <button id="btn-refresh-pair-qr" class="btn btn-secondary btn-sm btn-block" style="margin-top: 10px;">🔄 重新生成配对二维码</button>
         </div>
       </div>
     </div>
 
-    <!-- 弹窗 2：离线二维码生成 -->
+    <!-- 弹窗 2：离线 Cookie 二维码生成（精简核心登录态） -->
     <div id="modal-qr" class="modal hidden">
       <div class="modal-content">
         <div class="modal-header">
@@ -353,7 +388,7 @@
         </div>
         <div class="modal-body">
           <div class="qr-select-group">
-            <label>选择同步平台：</label>
+            <label for="qr-platform-select">选择同步平台：</label>
             <select id="qr-platform-select">
               <option value="x">X (Twitter)</option>
               <option value="instagram">Instagram</option>
@@ -363,14 +398,14 @@
             </select>
           </div>
           <div id="qrcode-container" class="qrcode-wrapper"></div>
-          <div class="qr-hint">使用手机微信、相机或浏览器扫描二维码获取 Cookie 同步链接</div>
+          <div class="qr-hint" id="cookie-qr-hint">仅编码核心登录态字段以保证扫码识别率；使用手机扫码即可导入 ClipDown</div>
         </div>
       </div>
     </div>
   </div>
 
   <script src="../lib/qrcode-generator.js"></script>
-    <script src="../shared/pairing.js"></script>
-    <script src="popup.js"></script>
+  <script src="../shared/pairing.js"></script>
+  <script src="popup.js"></script>
 </body>
 </html>

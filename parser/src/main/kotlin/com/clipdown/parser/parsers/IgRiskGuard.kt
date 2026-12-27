@@ -19,17 +19,17 @@ object IgRiskGuard {
     private const val THRESHOLD = 2
     private const val COOLDOWN_MS = 10 * 60_000L
 
-    @Volatile
+    private val lock = Any()
+
     private var failStreak = 0
 
-    @Volatile
     private var cooldownUntil = 0L
 
     /** 冷却中剩余分钟数（0 = 未冷却），供 UI 与测试观察 */
     val remainingMinutes: Int
-        get() {
+        get() = synchronized(lock) {
             val left = cooldownUntil - System.currentTimeMillis()
-            return if (left <= 0) 0 else (left / 60_000).toInt() + 1
+            if (left <= 0) 0 else (left / 60_000).toInt() + 1
         }
 
     /**
@@ -39,7 +39,6 @@ object IgRiskGuard {
      *   失败异常照常抛出，只是不累加计数、不触发冷却。
      */
     fun <T> guard(ctx: ParseContext, caller: String, countsFailure: Boolean = true, block: () -> T): T {
-        val now = System.currentTimeMillis()
         val remainMin = remainingMinutes
         if (remainMin > 0) {
             throw ParseException(
@@ -50,25 +49,33 @@ object IgRiskGuard {
         }
         val result = runCatching(block)
         if (result.isSuccess) {
-            failStreak = 0
+            synchronized(lock) { failStreak = 0 }
             return result.getOrThrow()
         }
         if (countsFailure) {
-            failStreak++
-            if (failStreak >= THRESHOLD) {
-                cooldownUntil = now + COOLDOWN_MS
+            var triggered = false
+            var streakSnapshot = 0
+            synchronized(lock) {
+                failStreak++
+                if (failStreak >= THRESHOLD) {
+                    cooldownUntil = System.currentTimeMillis() + COOLDOWN_MS
+                    streakSnapshot = failStreak
+                    failStreak = 0
+                    triggered = true
+                }
+            }
+            if (triggered) {
                 ctx.log(
                     caller,
-                    "连续失败 $failStreak 次，冷却 ${COOLDOWN_MS / 60_000} 分钟（风控保护，期间不再发起请求）"
+                    "连续失败 $streakSnapshot 次，冷却 ${COOLDOWN_MS / 60_000} 分钟（风控保护，期间不再发起请求）"
                 )
-                failStreak = 0
             }
         }
         throw result.exceptionOrNull() ?: ParseException("解析失败", Platform.INSTAGRAM)
     }
 
     /** 状态复位（供设置页 Cookie 更新与测试调用） */
-    fun reset() {
+    fun reset() = synchronized(lock) {
         failStreak = 0
         cooldownUntil = 0L
     }

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- FileProvider 暴露给系统安装器与外部分享的路径 -->
+<!-- FileProvider 暴露给系统安装器与外部分享的路径（严格限定在应用自有目录内） -->
 <paths>
     <cache-path name="update" path="update/" />
     <external-files-path name="downloads" path="downloads/" />
-    <external-path name="external" path="." />
+    <files-path name="files" path="." />
 </paths>

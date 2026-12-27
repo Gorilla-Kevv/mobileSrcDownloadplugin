@@ -1,10 +1,14 @@
 package com.clipdown.downloader.engine
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.ProtocolException
 import java.util.concurrent.TimeUnit
@@ -52,8 +56,18 @@ class HttpFileDownloader(
         output: File,
         headers: Map<String, String>,
         state: State
+    ): Long = withContext(Dispatchers.IO) {
+        downloadInternal(url, output, headers, state, allowRange = true)
+    }
+
+    private suspend fun downloadInternal(
+        url: String,
+        output: File,
+        headers: Map<String, String>,
+        state: State,
+        allowRange: Boolean
     ): Long {
-        val existing = if (output.exists()) output.length() else 0L
+        val existing = if (allowRange && output.exists()) output.length() else 0L
         state.downloaded = existing
 
         val req = Request.Builder().url(url).apply {
@@ -64,23 +78,51 @@ class HttpFileDownloader(
         }.get().build()
 
         val http = buildClient()
+        val call = http.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        var retryFromZero = false
         try {
-            http.newCall(req).execute().use { resp ->
+            call.execute().use { resp ->
+                if (resp.code == 416 && existing > 0) {
+                    // Range 越界（文件可能已完整或服务端变更）：删掉本地残留并从 0 字节重拉
+                    retryFromZero = true
+                    return@use
+                }
                 if (!resp.isSuccessful) {
                     throw DownloadHttpException(resp.code, "下载请求失败：HTTP ${resp.code}")
                 }
                 val body = resp.body ?: throw DownloadHttpException(-1, "响应体为空")
 
-                val resumed = resp.code == 206
+                var resumed = resp.code == 206 && existing > 0
+                if (resumed) {
+                    val contentRange = resp.header("Content-Range")
+                    if (!contentRange.isNullOrBlank()) {
+                        val expectedPrefix = "bytes $existing-"
+                        if (!contentRange.trim().startsWith(expectedPrefix, ignoreCase = true)) {
+                            // 服务端返回的起始偏移与本地长度不匹配，禁止盲目 seek 拼接
+                            retryFromZero = true
+                            return@use
+                        }
+                    }
+                }
+
                 val contentLength = body.contentLength()
+                if (!resumed) {
+                    state.downloaded = 0L
+                }
                 state.total = if (contentLength > 0) {
                     if (resumed) existing + contentLength else contentLength
                 } else state.total
 
-                val mode = if (resumed && existing > 0) "rw" else "rw"
-                RandomAccessFile(output, mode).use { raf ->
-                    if (!resumed) raf.setLength(0)
-                    if (resumed) raf.seek(existing)
+                RandomAccessFile(output, "rw").use { raf ->
+                    if (!resumed) {
+                        raf.setLength(0)
+                        raf.seek(0)
+                    } else {
+                        raf.seek(existing)
+                    }
 
                     body.byteStream().use { input ->
                         val buffer = ByteArray(BUFFER_SIZE)
@@ -97,8 +139,25 @@ class HttpFileDownloader(
                     }
                 }
             }
+        } catch (e: DownloadCanceledException) {
+            throw e
         } catch (e: ProtocolException) {
+            if (!currentCoroutineContext().isActive) throw DownloadCanceledException()
             throw DownloadHttpException(-1, "下载数据未接收完整：网络传输提前中断（${e.message}）")
+        } catch (e: IOException) {
+            if (!currentCoroutineContext().isActive || call.isCanceled()) {
+                throw DownloadCanceledException()
+            }
+            throw e
+        } finally {
+            cancelHandle?.dispose()
+        }
+
+        if (retryFromZero) {
+            if (output.exists()) output.delete()
+            state.downloaded = 0L
+            state.total = 0L
+            return downloadInternal(url, output, headers, state, allowRange = false)
         }
 
         // 完整性断言：服务端给出长度时，校验实际落盘大小，杜绝网络中断未读完却被当做完成的情况
@@ -111,7 +170,7 @@ class HttpFileDownloader(
         }
 
         // 服务端未给出长度时，以落盘大小回填
-        if (state.total <= 0) state.total = state.downloaded
+        if (state.total <= 0) state.total = actualLength
         return actualLength
     }
 

@@ -58,6 +58,8 @@ object BookmarkletUtil {
         val checkToken = when (platform) {
             Platform.INSTAGRAM -> "sessionid"
             Platform.XIAOHONGSHU -> "web_session"
+            Platform.X -> "auth_token"
+            Platform.YOUTUBE -> "SAPISID"
             Platform.FACEBOOK -> "c_user"
             else -> ""
         }
@@ -76,6 +78,8 @@ object BookmarkletUtil {
     fun getPlatformWebUrl(platform: Platform): String = when (platform) {
         Platform.INSTAGRAM -> "https://www.instagram.com/"
         Platform.XIAOHONGSHU -> "https://www.xiaohongshu.com/"
+        Platform.X -> "https://x.com/"
+        Platform.YOUTUBE -> "https://m.youtube.com/"
         Platform.FACEBOOK -> "https://m.facebook.com/"
         else -> "https://www.instagram.com/"
     }
