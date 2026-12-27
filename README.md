@@ -86,7 +86,7 @@ mobileSrcDownloadplugin/
 
 ## 四、能力一览
 
-> 当前线上版本：**v1.1.39（versionCode 44）** · 阶段 91/92/93/94/95 已发布 · 单测基线 **221 例全绿**（parser 133 + downloader 52 + app 36）
+> 当前线上版本：**v1.1.40（versionCode 45）** · 电脑端扩展 **v1.8.0**、跨端方案 B 挑战配对与手机端全量修复已发布 · 单测基线 **252 例全绿**（parser 141 + downloader 58 + app 53）
 
 **解析**
 - 9 个平台解析器 + 通用网页兜底，SPI 注册表可插拔
